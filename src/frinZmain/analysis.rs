@@ -147,6 +147,8 @@ pub struct AnalysisResults {
     pub residual_delay: f32,
     /// Continuous residual at the first sector epoch, or the reason the fit failed.
     pub group_delay: Option<Result<crate::search::GroupDelayEstimate, &'static str>>,
+    /// Delay (samples) and rate (Hz) on the dyadic fringe search lattice.
+    pub(crate) fringe_delay_rate: Option<(f64, f64)>,
     pub corrected_delay: f32,
     pub delay_offset: f32,
     // Frequency
@@ -185,7 +187,9 @@ impl AnalysisResults {
     pub fn fitted_delay_rate(&self) -> Result<(f64, f64), &'static str> {
         match self.group_delay {
             Some(fit) => fit.map(|f| (f.delay_samples, f.rate_hz)),
-            None => Ok((self.residual_delay.into(), self.residual_rate.into())),
+            None => Ok(self
+                .fringe_delay_rate
+                .unwrap_or((self.residual_delay.into(), self.residual_rate.into()))),
         }
     }
 }
@@ -723,6 +727,7 @@ pub fn analyze_results(
         delay_noise,
         residual_delay: residual_delay_val,
         group_delay: None,
+        fringe_delay_rate: None,
         corrected_delay: args.delay_correct,
         delay_offset,
         freq_max_amp,

@@ -189,6 +189,23 @@ pub fn read_sector_metadata(
     Ok((sector_epoch(sector)?, sector_integration_time(sector)))
 }
 
+/// Use the first sector's start and end stamps for NICT's rate-bin conversion.
+pub(crate) fn fringe_sector_interval(
+    bytes: &[u8],
+    header: &CorHeader,
+    first: usize,
+) -> io::Result<Option<f32>> {
+    let range = sector_byte_range(header, bytes.len(), first, first + 1)?;
+    let sector = &bytes[range];
+    let unix_seconds = |stamp: &[u8]| {
+        f64::from(i32::from_le_bytes(stamp[..4].try_into().unwrap()))
+            + f64::from(u32::from_le_bytes(stamp[4..8].try_into().unwrap())) * 1.0e-9
+    };
+    // fringe converts both absolute timestamps to double before subtraction.
+    let interval = unix_seconds(&sector[8..16]) - unix_seconds(&sector[..8]);
+    Ok((interval > 0.0).then_some(interval as f32))
+}
+
 pub(crate) fn sector_epochs<'a>(
     bytes: &'a [u8],
     header: &CorHeader,

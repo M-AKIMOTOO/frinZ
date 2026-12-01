@@ -740,6 +740,7 @@ Example: `YAMAGU32_YAMAGU34_2025001120000_3C84_x_len60s_rfi`
 - `--output`: Save text results
 - `--header`: Show header information
 - `--plot`: Generate fringe plots
+- `--output-plane`: Save the native complex delay-rate FFT grid as TSV. Add `--freq` for the frequency-rate grid.
 - `--add-plot`: Generate time series plots
 - `--cross-output`: Output complex visibility data
 - `--dynamic-spectrum`: Generate dynamic spectrum plots
@@ -747,12 +748,19 @@ Example: `YAMAGU32_YAMAGU34_2025001120000_3C84_x_len60s_rfi`
 ## Performance Notes
 
 Ordinary `.cor` fringe analysis and `--search` use exactly the selected
-correlation rows for the fringe-rate FFT. They do not append zero rows to reach
-a power of two or oversample the rate axis, so lengths such as 7800 are valid
-FFT lengths and use only measured data. `--plot` zero-pads the row FFT only for
-the plotted rate grid; its default factor is 8 and `--rate-padding` changes
-that plot resolution. This padding does not affect fringe measurements, search
-results, or SNR. The same plot-only padding applies to `--plot --frequency`.
+correlation rows for the fringe-rate FFT, including lengths such as 7800.
+`--plot` and `--plot --freq` use a display grid with a default rate padding of 8.
+`--rate-padding` sets the rate grid for the figure and its plot NPZ sidecar.
+Fringe measurements, SNR, and `--output-plane` use the native FFT grid at every setting.
+
+`--output-plane` saves one TSV per integration window under `frinZ/fringe_graph/`.
+Each data row represents one cell in the native grid, ordered by rate and then
+by delay or frequency. `--rrange` filters the exported rate axis and
+`--drange` filters the exported delay axis. Both endpoints are inclusive and
+refer to the coordinates written in the TSV. The columns are
+`rate_hz, delay_sample, real, imag` for delay-rate and
+`rate_hz, frequency_offset_mhz, frequency_hz, real, imag` for frequency-rate.
+`frequency_hz` is the header observing frequency plus the plotted offset.
 
 Large `.cor` inputs use memory mapping, and `.zst` inputs are decoded to a temporary
 backing file. NPZ entries are compressed sequentially into a temporary archive

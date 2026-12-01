@@ -209,6 +209,10 @@ pub struct Args {
     #[arg(long)]
     pub plot: bool,
 
+    /// Export the native complex FFT grid and its coordinates as TSV.
+    #[arg(long)]
+    pub output_plane: bool,
+
     /// Save the selected delay-rate or frequency-rate plane as a FITS image.
     #[arg(long)]
     pub fits: bool,
@@ -296,7 +300,7 @@ pub struct Args {
     #[arg(long = "frange", num_args = 2, value_names = ["MIN", "MAX"])]
     pub frange: Vec<f32>,
 
-    /// Rate-axis zero padding for plot grids; fringe analysis and SNR use native rows.
+    /// Rate-axis zero padding for plot grids. Measurements and plane TSV use native rows.
     #[arg(long, default_value_t = DEFAULT_RATE_PADDING)]
     pub rate_padding: u32,
 
@@ -334,7 +338,7 @@ pub struct Args {
         num_args = 0..=1,
         default_missing_value = "peak",
         value_name = "MODE",
-        value_parser = ["peak", "deep", "deep2", "coherent", "group-delay", "rate", "acel"],
+        value_parser = ["peak", "deep", "deep2", "coherent", "group-delay", "fringe", "rate", "acel"],
         action = ArgAction::Append
     )]
     pub search: Vec<String>,
@@ -434,13 +438,31 @@ impl Args {
             .find(|mode| {
                 matches!(
                     mode.as_str(),
-                    "peak" | "deep" | "deep2" | "coherent" | "group-delay"
+                    "peak" | "deep" | "deep2" | "coherent" | "group-delay" | "fringe"
                 )
             })
             .map(|s| s.as_str())
     }
 
+    pub(crate) fn fringe_search(&self) -> bool {
+        self.primary_search_mode() == Some("fringe")
+    }
+
+    pub(crate) fn search_reference_frequency(&self, observing_frequency: f64) -> f64 {
+        if self.fringe_search() {
+            // NICT fringe applies one rate rotation to the whole spectrum.
+            0.0
+        } else {
+            observing_frequency
+        }
+    }
+
     pub fn validate_runtime(&self) -> Result<(), String> {
+        if self.frequency && self.fringe_search() {
+            return Err(
+                "--search fringe operates on the delay-rate plane; omit --frequency".into(),
+            );
+        }
         if self.frequency && self.primary_search_mode() == Some("group-delay") {
             return Err(
                 "--search group-delay measures the full-band delay in delay-rate mode".into(),
@@ -512,6 +534,7 @@ impl Default for Args {
             histogram_bins: 256,
             rfi_npz_mask: None,
             plot: false,
+            output_plane: false,
             fits: false,
             frequency: false,
             cor2bin: false,

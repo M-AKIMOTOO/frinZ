@@ -712,6 +712,7 @@ mod deep {
         bandpass_gains: Option<Vec<Complex<f64>>>,
         phase_times: &'a [f64],
         static_phase_cycles: Vec<f64>,
+        reference_frequency_hz: f64,
     }
 
     // A continuous search window can fall entirely between FFT bins. Use the
@@ -755,6 +756,12 @@ mod deep {
         first_phase: Complex<f64>,
         step: Complex<f64>,
     ) {
+        if step == Complex::new(1.0, 0.0) {
+            for (sum, sample) in sums.iter_mut().zip(samples) {
+                *sum += Complex::new(f64::from(sample.re), f64::from(sample.im)) * first_phase;
+            }
+            return;
+        }
         let step2 = step * step;
         let step4 = step2 * step2;
         let mut phases = [
@@ -779,6 +786,12 @@ mod deep {
     impl<'a> DeepSearchContext<'a> {
         fn fft_for_correction(&self, delay: f64, rate: f64) -> (Array2<C32>, usize) {
             const RATE_PADDING: u32 = 1;
+            let physical_samples = self.phase_times.len() * (self.effective_fft_point / 2) as usize;
+            let input = if self.args.fringe_search() {
+                &self.complex_vec[..physical_samples]
+            } else {
+                self.complex_vec
+            };
             let (mut freq_rate_array, padding_length) = if rate == 0.0
                 && delay == 0.0
                 && self.args.acel_correct == 0.0
@@ -786,7 +799,7 @@ mod deep {
                 && self.args.snap_correct == 0.0
             {
                 process_fft(
-                    self.complex_vec,
+                    input,
                     self.physical_length,
                     self.effective_fft_point,
                     self.header.sampling_speed,
@@ -794,12 +807,10 @@ mod deep {
                     RATE_PADDING,
                 )
             } else {
-                let mut corrected = self.complex_vec.to_vec();
+                let mut corrected = input.to_vec();
                 // Library callers may append zero-padding rows. Only the
                 // physical rows have epochs; including padding makes the
                 // correction helper reject the entire phase model.
-                let physical_samples =
-                    self.phase_times.len() * (self.effective_fft_point / 2) as usize;
                 apply_phase_correction_in_place_at_times(
                     &mut corrected[..physical_samples],
                     (self.effective_fft_point / 2) as usize,
@@ -811,7 +822,7 @@ mod deep {
                     self.header.sampling_speed as u32,
                     self.effective_fft_point as u32,
                     self.phase_times,
-                    self.header.observing_frequency,
+                    self.reference_frequency_hz,
                     self.args.channel_origin_bins,
                 );
                 process_fft(
@@ -852,7 +863,11 @@ mod deep {
         ) -> (f32, f32) {
             let fft_point = self.effective_fft_point as usize;
             let half = (fft_point / 2) as f32;
-            let rate_axis = rate_cal(padding_length as f32, self.effective_integ_time);
+            let fringe = self.args.fringe_search();
+            let mut rate_axis = rate_cal(padding_length as f32, self.effective_integ_time);
+            if fringe && padding_length.is_multiple_of(2) {
+                rate_axis[0] = -rate_axis[0]; // NICT labels the Nyquist bin positive.
+            }
             let delay_at = |index: usize| index as f32 - half + 1.0;
             let delay_window = coarse_window((0..fft_point).map(delay_at), &self.args.drange);
             let rate_window = coarse_window(rate_axis.iter().copied(), &self.args.rrange);
@@ -860,6 +875,7 @@ mod deep {
             let mut transform = DelayTransform::new(fft_point, 1);
             let mut max_power = -1.0;
             let mut peak = (0.0, 0.0);
+            let mut peak_order = (usize::MAX, usize::MAX);
 
             // Only the seed is needed here. Noise and phase are measured on
             // the final, fringe-corrected plane.
@@ -873,7 +889,19 @@ mod deep {
                 {
                     let delay = delay_at(index);
                     let power = value.norm_sqr();
-                    if power > max_power
+                    if power < max_power {
+                        continue;
+                    }
+                    // In an exact tie, fringe keeps the first peak in unshifted FFT order.
+                    let order = if fringe {
+                        (
+                            (rate_index + padding_length.div_ceil(2)) % padding_length,
+                            (index + fft_point / 2 + 1) % fft_point,
+                        )
+                    } else {
+                        (0, 0)
+                    };
+                    if (power > max_power || (fringe && power == max_power && order < peak_order))
                         && in_window(delay, delay_window)
                         && !in_delay_rate_mask(delay, rate, mask)
                         && !self
@@ -884,6 +912,7 @@ mod deep {
                     {
                         max_power = power;
                         peak = (delay, rate);
+                        peak_order = order;
                     }
                 }
             }
@@ -928,7 +957,9 @@ mod deep {
         fn coarse_estimates(&self, algorithm: DeepSearchAlgorithm) -> (f32, f32) {
             let (mut frequencies, padding_length) = self.fft_for_correction(0.0, 0.0);
             self.apply_bandpass(&mut frequencies);
-            if !needs_frequency_domain_coarse_search(self.args) && self.current_length > 2 {
+            if !needs_frequency_domain_coarse_search(self.args)
+                && (self.current_length > 2 || self.args.fringe_search())
+            {
                 return self.coarse_delay_peak(&frequencies, padding_length);
             }
 
@@ -953,7 +984,7 @@ mod deep {
         }
 
         fn channel_rf_increment(&self) -> f64 {
-            let reference = self.header.observing_frequency;
+            let reference = self.reference_frequency_hz;
             if reference.is_finite() && reference.abs() > f64::EPSILON {
                 self.header.sampling_speed as f64 / self.effective_fft_point as f64 / reference
             } else {
@@ -976,7 +1007,7 @@ mod deep {
             (Complex::from_polar(1.0, -2.0 * PI * origin) * step, step)
         }
 
-        fn coherent_spectrum_at_rate(&self, rate: f32, spectrum: &mut [Complex<f64>]) {
+        fn coherent_spectrum_at_rate(&self, rate: f64, spectrum: &mut [Complex<f64>]) {
             spectrum.fill(Complex::new(0.0, 0.0));
             let channel_count = spectrum.len();
             let rf_increment = self.channel_rf_increment();
@@ -986,8 +1017,7 @@ mod deep {
                 .take(self.phase_times.len())
                 .enumerate()
             {
-                let (first_phase, step) =
-                    self.row_rotation(row_index, 0.0, rate.into(), rf_increment);
+                let (first_phase, step) = self.row_rotation(row_index, 0.0, rate, rf_increment);
                 add_rotated_channels(&mut spectrum[1..], &row[1..], first_phase, step);
             }
 
@@ -1004,8 +1034,8 @@ mod deep {
             }
         }
 
-        fn spectrum_power(&self, spectrum: &[Complex<f64>], delay: f32) -> f64 {
-            let angle = -2.0 * PI * delay as f64 / self.effective_fft_point as f64;
+        fn spectrum_power(&self, spectrum: &[Complex<f64>], delay: f64) -> f64 {
+            let angle = -2.0 * PI * delay / self.effective_fft_point as f64;
             let step = Complex::from_polar(1.0, angle);
             let mut factor = step;
             let mut sum = Complex::<f64>::default();
@@ -1045,7 +1075,7 @@ mod deep {
                     .map_init(
                         || vec![Complex::<f64>::default(); channel_count],
                         |spectrum, (r, &rate)| {
-                            self.coherent_spectrum_at_rate(rate, spectrum);
+                            self.coherent_spectrum_at_rate(f64::from(rate), spectrum);
                             delays
                                 .iter()
                                 .enumerate()
@@ -1054,7 +1084,7 @@ mod deep {
                                         && !self.candidate_is_masked(**delay, rate)
                                 })
                                 .filter_map(|(d, &delay)| {
-                                    let power = self.spectrum_power(spectrum, delay);
+                                    let power = self.spectrum_power(spectrum, f64::from(delay));
                                     power.is_finite().then_some((d, r, power))
                                 })
                                 .max_by(|a, b| a.2.total_cmp(&b.2).then_with(|| b.0.cmp(&a.0)))
@@ -1146,6 +1176,84 @@ mod deep {
             best.ok_or_else(|| {
                 "no finite, unmasked fringe candidate in the requested search windows".into()
             })
+        }
+
+        fn refine_fringe(&self, cpu_count: u32) -> Result<(f64, f64), Box<dyn Error>> {
+            let duration = self.phase_times.len() as f64 * f64::from(self.effective_integ_time);
+            let (delay, rate) = self.coarse_estimates(DeepSearchAlgorithm::PeakPolish);
+            let delay_bounds = window_bounds(&self.args.drange);
+            let rate_bounds = window_bounds(&self.args.rrange);
+            let delay = delay_bounds
+                .filter(|&bounds| !in_window(delay, Some(bounds)))
+                .map_or(delay, |(low, high)| low.midpoint(high));
+            let coarse_bin = (f64::from(rate) * duration).round();
+            let rate_bin = rate_bounds
+                .filter(|&bounds| !in_window(rate, Some(bounds)))
+                .map_or(coarse_bin, |(low, high)| {
+                    f64::from(low.midpoint(high)) * duration
+                });
+            let mut best = (f64::from(delay), rate_bin);
+            let directions = [1.0, 0.0, -1.0];
+            let rate_directions = if self.physical_length > 1 {
+                &directions[..]
+            } else {
+                best.1 = 0.0;
+                &directions[1..2]
+            };
+            let mut spectra = vec![
+                vec![Complex::default(); self.effective_fft_point as usize / 2];
+                rate_directions.len()
+            ];
+            let pool = search_pool(determine_effective_cpu_count(cpu_count))?;
+            let mut scale = 1.0;
+            let mut found_candidate = false;
+            while scale > 0.00001 {
+                // Keep the search coordinates in bins so every added step
+                // is an exact power of two. Convert to Hz only for evaluation.
+                let candidate = pool.install(|| {
+                    spectra
+                        .par_iter_mut()
+                        .zip(rate_directions)
+                        .enumerate()
+                        .filter_map(|(rate_index, (spectrum, &direction))| {
+                            let rate_bin = best.1 + direction * scale;
+                            let rate = rate_bin / duration;
+                            if !in_window(rate as f32, rate_bounds) {
+                                return None;
+                            }
+                            self.coherent_spectrum_at_rate(rate, spectrum);
+                            directions
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(delay_index, direction)| {
+                                    let delay = best.0 + direction * scale;
+                                    if !in_window(delay as f32, delay_bounds)
+                                        || self.candidate_is_masked(delay as f32, rate as f32)
+                                    {
+                                        return None;
+                                    }
+                                    let power = self.spectrum_power(spectrum, delay);
+                                    power.is_finite().then_some((
+                                        power,
+                                        std::cmp::Reverse((delay_index, rate_index)),
+                                        (delay, rate_bin),
+                                    ))
+                                })
+                                .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                        })
+                        .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                });
+                if let Some((_, _, peak)) = candidate {
+                    best = peak;
+                    found_candidate = true;
+                }
+                scale *= 0.5;
+            }
+            if found_candidate {
+                Ok((best.0, best.1 / duration))
+            } else {
+                Err("no finite, unmasked fringe candidate in the requested search windows".into())
+            }
         }
 
         fn final_analysis(&self, final_delay: f64, final_rate: f64) -> DeepSearchResult {
@@ -1418,6 +1526,7 @@ mod deep {
         // Recorded offsets preserve gaps. Residual phase is referenced to
         // the first physical sample of the analyzed segment.
         let measure_group_delay = args.primary_search_mode() == Some("group-delay");
+        let fringe = args.fringe_search();
         if measure_group_delay && args.frequency {
             return Err("group delay requires full-band delay-rate analysis".into());
         }
@@ -1458,28 +1567,39 @@ mod deep {
             .as_deref()
             .map(|data| bandpass_gains(data).take(fft_point_half).collect());
         let phase_row_count = rows.min(physical_length.max(0) as usize);
-        let phase_times: Cow<'_, [f64]> = if let Some(times) = recorded_phase_times {
-            if times.len() != phase_row_count {
-                return Err(format!(
-                    "記録時刻数 ({}) と解析行数 ({}) が一致しません",
-                    times.len(),
-                    phase_row_count
-                )
-                .into());
-            }
-            let phase_epoch = times.first().copied().unwrap_or(0.0);
-            if phase_epoch == 0.0 {
-                Cow::Borrowed(times)
+        if fringe
+            && (phase_row_count == 0
+                || !effective_integ_time.is_finite()
+                || effective_integ_time <= 0.0)
+        {
+            return Err(
+                "fringe search requires at least one sector and a positive integration time".into(),
+            );
+        }
+        // NICT fringe defines rate using uniformly spaced sector indices.
+        let phase_times: Cow<'_, [f64]> =
+            if let Some(times) = recorded_phase_times.filter(|_| !fringe) {
+                if times.len() != phase_row_count {
+                    return Err(format!(
+                        "記録時刻数 ({}) と解析行数 ({}) が一致しません",
+                        times.len(),
+                        phase_row_count
+                    )
+                    .into());
+                }
+                let phase_epoch = times.first().copied().unwrap_or(0.0);
+                if phase_epoch == 0.0 {
+                    Cow::Borrowed(times)
+                } else {
+                    Cow::Owned(times.iter().map(|time| *time - phase_epoch).collect())
+                }
             } else {
-                Cow::Owned(times.iter().map(|time| *time - phase_epoch).collect())
-            }
-        } else {
-            Cow::Owned(
-                (0..phase_row_count)
-                    .map(|row_idx| row_idx as f64 * effective_integ_time as f64)
-                    .collect(),
-            )
-        };
+                Cow::Owned(
+                    (0..phase_row_count)
+                        .map(|row_idx| row_idx as f64 * effective_integ_time as f64)
+                        .collect(),
+                )
+            };
         let static_phase_cycles: Vec<f64> = phase_times
             .iter()
             .map(|&time_sec| {
@@ -1503,21 +1623,25 @@ mod deep {
             bandpass_gains,
             phase_times: &phase_times,
             static_phase_cycles,
+            reference_frequency_hz: args.search_reference_frequency(header.observing_frequency),
         };
 
         // Auto-correlations have exactly zero physical delay and fringe rate.
         // Cross-correlations reacquire a coarse peak for each segment.
         let autocorrelation = is_autocorrelation_header(header);
-        let (delay, rate) = if autocorrelation {
+        let (delay, rate) = if fringe {
+            context.refine_fringe(cpu_count_arg)?
+        } else if autocorrelation {
             (0.0, 0.0)
         } else {
-            context.refine_peak(algorithm, cpu_count_arg)?
+            let (delay, rate) = context.refine_peak(algorithm, cpu_count_arg)?;
+            (delay.into(), rate.into())
         };
         let group_delay = if measure_group_delay {
             let fit = if autocorrelation {
                 Err("autocorrelation")
             } else {
-                context.fit_group_delay(delay.into(), rate.into())
+                context.fit_group_delay(delay, rate)
             };
             Some(fit)
         } else {
@@ -1525,10 +1649,11 @@ mod deep {
         };
         let (delay, rate) = match &group_delay {
             Some(Ok(f)) => (f.delay_samples, f.rate_hz),
-            _ => (delay.into(), rate.into()),
+            _ => (delay, rate),
         };
         let mut output = context.final_analysis(delay, rate);
         output.analysis_results.group_delay = group_delay;
+        output.analysis_results.fringe_delay_rate = fringe.then_some((delay, rate));
         Ok(output)
     }
 
@@ -1635,8 +1760,74 @@ mod deep {
     mod tests {
         use super::{
             generate_search_points, needs_frequency_domain_coarse_search, rate_search_bounds,
+            run_peak_search_with_phase_times, Complex, CorHeader, PI,
         };
         use crate::args::Args;
+
+        #[test]
+        fn fringe_recovers_dyadic_delay_and_rate_bin_with_gapped_timestamps() {
+            let rows = 21;
+            let fft = 64;
+            let cadence = 0.125;
+            let delay = 2.0 + 8721.0 / 65536.0;
+            let rate_bin = -3.0 - 9927.0 / 65536.0;
+            let duration = f64::from(rows) * f64::from(cadence);
+            let mut samples = Vec::new();
+            let mut times = Vec::new();
+            for row in 0..rows {
+                let gap = if row < 10 { 0.0 } else { 5.0 };
+                times.push(f64::from(row) * f64::from(cadence) + gap);
+                for channel in 0..fft / 2 {
+                    let phase = 0.32
+                        + 2.0
+                            * PI
+                            * (delay * f64::from(channel) / f64::from(fft)
+                                + rate_bin * f64::from(row) / f64::from(rows));
+                    let sample = if channel == 0 {
+                        Complex::new(10.0, 0.0) // DC must not affect the peak.
+                    } else {
+                        Complex::from_polar(0.001, phase as f32)
+                    };
+                    samples.push(sample);
+                }
+            }
+            let header = CorHeader {
+                sampling_speed: 1_024_000_000,
+                observing_frequency: 6.6e9,
+                fft_point: fft,
+                number_of_sector: rows,
+                station1_name: "A".into(),
+                station2_name: "B".into(),
+                ..CorHeader::default()
+            };
+            let args = Args {
+                search: vec!["fringe".into()],
+                ..Args::default()
+            };
+            let epoch = chrono::DateTime::UNIX_EPOCH;
+            let result = run_peak_search_with_phase_times(
+                &samples,
+                &header,
+                rows,
+                rows,
+                cadence,
+                &epoch,
+                &epoch,
+                &[],
+                &None,
+                &args,
+                rows,
+                1,
+                None,
+                &times,
+            )
+            .unwrap()
+            .analysis_results;
+            let (fitted_delay, fitted_rate) = result.fitted_delay_rate().unwrap();
+            assert_eq!(fitted_delay, delay);
+            assert!((fitted_rate * duration - rate_bin).abs() < 1e-12);
+            assert!((f64::from(result.delay_phase) - 0.32_f64.to_degrees()).abs() < 1e-4);
+        }
 
         #[test]
         fn output_options_do_not_select_a_different_coarse_search() {

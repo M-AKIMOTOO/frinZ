@@ -1,5 +1,6 @@
 use byteorder::{LittleEndian, WriteBytesExt};
 use chrono::{DateTime, Utc};
+use ndarray::{s, ArrayView2};
 use num_complex::Complex;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -10,6 +11,71 @@ use crate::header::CorHeader;
 use crate::search::GroupDelayEstimate;
 
 type C32 = Complex<f32>;
+
+pub(crate) enum PlaneAxis {
+    Delay,
+    Frequency { observing_hz: f64 },
+}
+
+pub(crate) fn write_complex_plane_tsv(
+    path: &Path,
+    plane: ArrayView2<'_, C32>,
+    rates_hz: &[f32],
+    coordinates: &[f32],
+    axis: PlaneAxis,
+    rate_bounds: Option<(f32, f32)>,
+    coordinate_bounds: Option<(f32, f32)>,
+) -> io::Result<()> {
+    if plane.dim() != (rates_hz.len(), coordinates.len()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "complex plane shape does not match its axes",
+        ));
+    }
+    let selected_bins = |axis: &[f32], bounds: Option<(f32, f32)>| match bounds {
+        Some((low, high)) => {
+            axis.partition_point(|&x| x < low)..axis.partition_point(|&x| x <= high)
+        }
+        None => 0..axis.len(),
+    };
+    let rate_bins = selected_bins(rates_hz, rate_bounds);
+    let coordinate_bins = selected_bins(coordinates, coordinate_bounds);
+    let plane = plane.slice(s![rate_bins.clone(), coordinate_bins.clone()]);
+    let rates_hz = &rates_hz[rate_bins];
+    let coordinates = &coordinates[coordinate_bins];
+    let columns = match axis {
+        PlaneAxis::Delay => "delay_sample",
+        PlaneAxis::Frequency { .. } => "frequency_offset_mhz\tfrequency_hz",
+    };
+    let x_fields: Vec<_> = coordinates
+        .iter()
+        .map(|&x| match axis {
+            PlaneAxis::Delay => format!("{x:e}"),
+            PlaneAxis::Frequency { observing_hz } => {
+                format!("{x:e}\t{:e}", f64::from(x).mul_add(1.0e6, observing_hz))
+            }
+        })
+        .collect();
+
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    {
+        let mut writer = BufWriter::with_capacity(256 * 1024, temporary.as_file_mut());
+        writeln!(writer, "rate_hz\t{columns}\treal\timag")?;
+        for (&rate, row) in rates_hz.iter().zip(plane.rows()) {
+            let rate = format!("{rate:e}");
+            for (x, value) in x_fields.iter().zip(row) {
+                writeln!(writer, "{rate}\t{x}\t{:e}\t{:e}", value.re, value.im)?;
+            }
+        }
+        writer.flush()?;
+    }
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
 
 pub fn output_header_info(
     header: &CorHeader,
@@ -245,19 +311,18 @@ pub(crate) fn group_delay_fields(fit: &Result<GroupDelayEstimate, &'static str>)
 }
 
 fn display_delay_rate(results: &AnalysisResults) -> (String, String) {
-    match &results.group_delay {
-        Some(Ok(f)) => (
-            format!(
-                "{:+.15e}",
-                f64::from(results.corrected_delay) + f.delay_samples
-            ),
-            format!("{:+.15e}", f64::from(results.corrected_rate) + f.rate_hz),
-        ),
-        Some(Err(_)) => ("NaN".into(), "NaN".into()),
-        None => (
+    if results.group_delay.is_none() && results.fringe_delay_rate.is_none() {
+        return (
             format!("{:+.8e}", results.corrected_delay + results.residual_delay),
             format!("{:+.8e}", results.corrected_rate + results.residual_rate),
+        );
+    }
+    match results.fitted_delay_rate() {
+        Ok((delay, rate)) => (
+            format!("{:+.15e}", f64::from(results.corrected_delay) + delay),
+            format!("{:+.15e}", f64::from(results.corrected_rate) + rate),
         ),
+        Err(_) => ("NaN".into(), "NaN".into()),
     }
 }
 

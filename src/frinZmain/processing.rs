@@ -36,14 +36,14 @@ use crate::output::{
     format_delay_output, format_delay_tsv_header, format_delay_tsv_row, format_freq_output,
     format_freq_tsv_header, format_freq_tsv_row, format_group_delay_tsv_header,
     generate_output_names, group_delay_fields, insert_product_before_processing_suffixes,
-    output_header_info, GROUP_DELAY_COLUMNS, GROUP_DELAY_UNITS,
+    output_header_info, write_complex_plane_tsv, PlaneAxis, GROUP_DELAY_COLUMNS, GROUP_DELAY_UNITS,
 };
 use crate::plot::{
     delay_plane, frequency_plane, plot_dynamic_spectrum_freq, plot_dynamic_spectrum_lag,
 };
 use crate::read::{
-    calculate_sector_range, read_sector_metadata, read_sector_time_offsets, read_visibility_data,
-    sector_epochs,
+    calculate_sector_range, fringe_sector_interval, read_sector_metadata, read_sector_time_offsets,
+    read_visibility_data, sector_epochs,
 };
 use crate::rfi::{detect_histogram_rfi, has_histogram_mode, parse_rfi_ranges, HistogramRfiResult};
 use crate::search;
@@ -53,6 +53,7 @@ use crate::spike34m::{
 use crate::stfft;
 use crate::utils::{
     delay_rate_mask_bounds, in_delay_rate_mask, parse_flag_time, safe_arg, seconds_between,
+    window_bounds,
 };
 type C32 = Complex<f32>;
 
@@ -333,16 +334,26 @@ pub fn process_cor_file(
     }
 
     // --- Create Output Directories ---
-    let mut plot_path: Option<PathBuf> = None;
-    if args.plot || args.fits {
-        let path = if args.in_beam {
+    let render_plane_plot = args.plot && args.cumulate == 0;
+    let plot_dir = if render_plane_plot || args.output_plane || args.fits {
+        let dir = if args.in_beam {
             frinz_dir.clone()
         } else {
-            frinz_dir.join("fringe_graph")
+            let domain = if args.frequency {
+                "freq_domain"
+            } else {
+                "time_domain"
+            };
+            frinz_dir
+                .join("fringe_graph")
+                .join(domain)
+                .join(format!("len{}s", args.length))
         };
-        fs::create_dir_all(&path)?;
-        plot_path = Some(path);
-    }
+        fs::create_dir_all(&dir)?;
+        Some(dir)
+    } else {
+        None
+    };
 
     let mut output_path: Option<PathBuf> = None;
     if args.output {
@@ -607,6 +618,7 @@ pub fn process_cor_file(
     let mut add_plot_complex: Vec<Complex<f32>> = Vec::new();
 
     let primary_search_mode = args.primary_search_mode();
+    let fringe_search = primary_search_mode == Some("fringe");
     // Contiguous native channels are averaged around their midpoint. Their
     // fractional offset matters to both the phase intercept and wideband rate.
     let channel_origin_bins = if primary_search_mode == Some("group-delay") {
@@ -624,6 +636,16 @@ pub fn process_cor_file(
         };
         let read_skip = stfft::window_start(args.skip, l1, stfft_plan);
         let read_loop_index = stfft::read_loop_index(l1, stfft_plan);
+        let first_sector = || {
+            let (first_sector, _) = calculate_sector_range(
+                &header,
+                requested_length,
+                read_skip,
+                read_loop_index,
+                args.cumulate != 0,
+            );
+            first_sector as usize
+        };
         let (complex_vec, current_obs_time, effective_integ_time) = match read_visibility_data(
             &mut cursor,
             &header,
@@ -659,6 +681,12 @@ pub fn process_cor_file(
             );
             break;
         }
+        let effective_integ_time = if fringe_search {
+            fringe_sector_interval(input_data.as_slice(), &header, first_sector())?
+                .unwrap_or(effective_integ_time)
+        } else {
+            effective_integ_time
+        };
 
         let is_flagged = time_flag_ranges
             .iter()
@@ -736,17 +764,7 @@ pub fn process_cor_file(
             || manual_acel_correct != 0.0
             || args.jerk_correct != 0.0
             || args.snap_correct != 0.0
-            || primary_search_mode.is_some();
-        let first_sector = || {
-            let (first_sector, _) = calculate_sector_range(
-                &header,
-                requested_length,
-                read_skip,
-                read_loop_index,
-                args.cumulate != 0,
-            );
-            first_sector as usize
-        };
+            || (primary_search_mode.is_some() && !fringe_search);
         let recorded_epochs = if args.contamination.is_some() {
             let first = first_sector();
             sector_epochs(
@@ -886,7 +904,7 @@ pub fn process_cor_file(
             mut delay_rate_2d_data_comp,
             _pre_bandpass_results,
         ) = match primary_search_mode {
-            Some(mode @ ("peak" | "deep" | "deep2" | "coherent" | "group-delay")) => {
+            Some(mode @ ("peak" | "deep" | "deep2" | "coherent" | "group-delay" | "fringe")) => {
                 // Diagnostic plot padding is applied separately, after measuring the fringe.
                 let mut search_args = loop_args.clone();
                 search_args.plot = false;
@@ -1070,6 +1088,7 @@ pub fn process_cor_file(
             );
             refreshed.residual_delay = old_residual_delay;
             refreshed.group_delay = analysis_results.group_delay;
+            refreshed.fringe_delay_rate = analysis_results.fringe_delay_rate;
             refreshed.residual_rate = old_residual_rate;
             refreshed.corrected_delay = old_corrected_delay;
             refreshed.corrected_rate = old_corrected_rate;
@@ -1085,7 +1104,7 @@ pub fn process_cor_file(
         // Plot grids may oversample the rate axis by zero-padding the row FFT.
         // Keep this second transform isolated from the native-resolution plane
         // used for all reported measurements and search decisions.
-        let plot_products = if args.plot && args.cumulate == 0 {
+        let plot_products = if render_plane_plot {
             let plot_args = {
                 let mut plot_args = loop_args.clone();
                 plot_args.rate_padding = args.rate_padding.max(1);
@@ -1098,15 +1117,13 @@ pub fn process_cor_file(
                 }
                 plot_args
             };
-            let plot_delay_correction = if primary_search_mode.is_some() {
-                analysis_results.residual_delay
+            let (plot_delay_correction, plot_rate_correction) = if primary_search_mode.is_some() {
+                analysis_results.fringe_delay_rate.unwrap_or((
+                    f64::from(analysis_results.residual_delay),
+                    f64::from(analysis_results.residual_rate),
+                ))
             } else {
-                0.0
-            };
-            let plot_rate_correction = if primary_search_mode.is_some() {
-                analysis_results.residual_rate
-            } else {
-                0.0
+                (0.0, 0.0)
             };
             let (mut plot_freq_rate_array, plot_padding_length) =
                 if let Some(Ok(fit)) = analysis_results.group_delay {
@@ -1153,7 +1170,7 @@ pub fn process_cor_file(
                         0.0,
                         effective_integ_time,
                         0.0,
-                        processing_header.observing_frequency,
+                        args.search_reference_frequency(processing_header.observing_frequency),
                     )
                 } else {
                     process_fft(
@@ -1179,8 +1196,11 @@ pub fn process_cor_file(
                 }
             }
 
-            let mut pre_bandpass_freq_rate_array =
-                bandpass_data.as_ref().map(|_| plot_freq_rate_array.clone());
+            let mut pre_bandpass_freq_rate_array = if render_plane_plot && bandpass_data.is_some() {
+                Some(plot_freq_rate_array.clone())
+            } else {
+                None
+            };
             if let Some(bp_data) = &bandpass_data {
                 apply_bandpass_correction(&mut plot_freq_rate_array, bp_data);
             }
@@ -1872,20 +1892,7 @@ pub fn process_cor_file(
         }
 
         if args.fits && args.cumulate == 0 {
-            if let Some(path) = &plot_path {
-                let length_label = if args.length == 0 {
-                    "0".to_string()
-                } else {
-                    args.length.to_string()
-                };
-                let plot_dir = if args.in_beam {
-                    path.clone()
-                } else if !args.frequency {
-                    path.join(format!("time_domain/len{}s", length_label))
-                } else {
-                    path.join(format!("freq_domain/len{}s", length_label))
-                };
-                fs::create_dir_all(&plot_dir)?;
+            if let Some(plot_dir) = &plot_dir {
                 let product = if args.frequency {
                     "freq_rate_search"
                 } else {
@@ -1958,8 +1965,62 @@ pub fn process_cor_file(
             }
         }
 
-        if args.plot && args.cumulate == 0 {
-            if let Some(path) = &plot_path {
+        if args.output_plane {
+            let (product, values, coordinates, axis) = if args.frequency {
+                (
+                    "freq_rate_plane",
+                    freq_rate_array
+                        .as_ref()
+                        .ok_or("frequency-rate plane is missing")?
+                        .t(),
+                    analysis_results
+                        .freq_range
+                        .as_slice()
+                        .ok_or("frequency axis is not contiguous")?,
+                    PlaneAxis::Frequency {
+                        observing_hz: processing_header.observing_frequency,
+                    },
+                )
+            } else {
+                (
+                    "delay_rate_plane",
+                    delay_rate_2d_data_comp.view(),
+                    analysis_results
+                        .delay_range
+                        .as_slice()
+                        .ok_or("delay axis is not contiguous")?,
+                    PlaneAxis::Delay,
+                )
+            };
+            let product = if loop_count > 1 {
+                format!("{product}_pp{}_n{physical_length}", first_sector())
+            } else {
+                product.to_owned()
+            };
+            let stem = insert_product_before_processing_suffixes(&base_filename, &product);
+            let path = plot_dir
+                .as_ref()
+                .expect("output plane directory exists")
+                .join(format!("{stem}.tsv"));
+            let delay_bounds = if args.frequency {
+                None
+            } else {
+                window_bounds(&args.drange)
+            };
+            write_complex_plane_tsv(
+                &path,
+                values,
+                &analysis_results.rate_range,
+                coordinates,
+                axis,
+                window_bounds(&args.rrange),
+                delay_bounds,
+            )?;
+            println!("# Complex plane TSV written to {:?}", path);
+        }
+
+        if render_plane_plot {
+            if let Some(plot_dir) = &plot_dir {
                 let (
                     plot_analysis_results,
                     plot_freq_rate_array,
@@ -1968,19 +2029,6 @@ pub fn process_cor_file(
                 ) = plot_products
                     .as_ref()
                     .expect("plot products are built when --plot is enabled");
-                let length_label = if args.length == 0 {
-                    "0".to_string()
-                } else {
-                    args.length.to_string()
-                };
-                let plot_dir = if args.in_beam {
-                    path.clone()
-                } else if !args.frequency {
-                    path.join(format!("time_domain/len{}s", length_label))
-                } else {
-                    path.join(format!("freq_domain/len{}s", length_label))
-                };
-                fs::create_dir_all(&plot_dir)?;
                 let product = if args.frequency {
                     "freq_rate_search"
                 } else {

@@ -1059,10 +1059,16 @@ fn collect_visibilities_from_cor(
             );
         }
         if needs_fit {
-            let times: Vec<_> = epochs
-                .iter()
-                .map(|&epoch| utils::seconds_between(epoch, segment_start))
-                .collect();
+            let times: Vec<_> = if args.fringe_search() {
+                (0..rows)
+                    .map(|row| f64::from(row) * f64::from(cadence))
+                    .collect()
+            } else {
+                epochs
+                    .iter()
+                    .map(|&epoch| utils::seconds_between(epoch, segment_start))
+                    .collect()
+            };
             let rebinned;
             let fit_data = if group == 1 {
                 samples.as_slice()
@@ -1101,7 +1107,7 @@ fn collect_visibilities_from_cor(
                     header.sampling_speed as u32,
                     native_fft as u32,
                     &times,
-                    header.observing_frequency,
+                    args.search_reference_frequency(header.observing_frequency),
                     0.0,
                 );
             }
@@ -1213,16 +1219,9 @@ fn fit_imaging_segment(
         times,
     )?
     .analysis_results;
-    let (delay, rate) = match result.group_delay {
-        Some(Ok(fit)) => (fit.delay_samples, fit.rate_hz),
-        Some(Err(reason)) => {
-            return Err(format!("Imaging fringe fit failed at {start}: {reason}").into())
-        }
-        None => (
-            f64::from(result.residual_delay),
-            f64::from(result.residual_rate),
-        ),
-    };
+    let (delay, rate) = result
+        .fitted_delay_rate()
+        .map_err(|reason| format!("Imaging fringe fit failed at {start}: {reason}"))?;
     Ok((delay, rate, f64::from(result.delay_snr)))
 }
 

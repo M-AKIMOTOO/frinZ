@@ -13,7 +13,8 @@ use crate::fft::apply_phase_correction_in_place_at_times;
 use crate::header::{parse_header, CorHeader};
 use crate::input_support::read_input_bytes;
 use crate::read::{
-    read_sector_time_offsets, read_visibility_data, FILE_HEADER_SIZE, SECTOR_HEADER_SIZE,
+    fringe_sector_interval, read_sector_time_offsets, read_visibility_data, FILE_HEADER_SIZE,
+    SECTOR_HEADER_SIZE,
 };
 use crate::rfi::parse_rfi_ranges;
 use crate::search;
@@ -123,6 +124,7 @@ fn apply_correction_to_cor_bytes(
     acel_hz_per_s: f32,
     jerk_hz_per_s2: f32,
     snap_hz_per_s3: f32,
+    rate_cycles_per_sector: f64,
 ) -> Result<(), Box<dyn Error>> {
     let rows = usize::try_from(header.number_of_sector.max(0))?;
     let width = (header.fft_point / 2) as usize;
@@ -168,6 +170,14 @@ fn apply_correction_to_cor_bytes(
             header.observing_frequency,
             0.0,
         );
+        if rate_cycles_per_sector != 0.0 {
+            let angle = -std::f64::consts::TAU * rate_cycles_per_sector * row as f64;
+            let rotation = Complex::cis(angle);
+            let rotation = C32::new(rotation.re as f32, rotation.im as f32);
+            for value in &mut spectra {
+                *value *= rotation;
+            }
+        }
         for (channel, value) in spectra.iter().enumerate() {
             let offset = visibility_start + channel * 8;
             write_f32_le(bytes, offset, value.re)?;
@@ -256,6 +266,11 @@ pub fn run_mkcor(args: &Args) -> Result<(), Box<dyn Error>> {
         false,
         &[],
     )?;
+    let effective_integ_time = if args.fringe_search() {
+        fringe_sector_interval(&bytes, &header, 0)?.unwrap_or(effective_integ_time)
+    } else {
+        effective_integ_time
+    };
     let physical_rows = header.number_of_sector;
     if search_data.len() != physical_rows as usize * width {
         return Err("--mkcor could not read all visibility rows".into());
@@ -296,7 +311,11 @@ pub fn run_mkcor(args: &Args) -> Result<(), Box<dyn Error>> {
             Some(path) => Some(read_bandpass_file(path)?),
             None => None,
         };
-        let padded_rows = pad_rows_to_power_of_two(&mut search_data, physical_rows, width);
+        let padded_rows = if args.fringe_search() {
+            physical_rows
+        } else {
+            pad_rows_to_power_of_two(&mut search_data, physical_rows, width)
+        };
         let mut search_args = args.clone();
         search_args.delay_correct = 0.0;
         search_args.rate_correct = 0.0;
@@ -330,20 +349,31 @@ pub fn run_mkcor(args: &Args) -> Result<(), Box<dyn Error>> {
     let total_delay = f64::from(args.delay_correct) + residual_delay;
     let total_rate = f64::from(args.rate_correct) + residual_rate;
     let total_acel = args.acel_correct;
+    // A phase rotation shared by all channels has no delay drift to store
+    // in the station clock polynomial.
+    let (clock_rate, rate_cycles_per_sector) = if args.fringe_search() {
+        (
+            f64::from(args.rate_correct),
+            residual_rate * f64::from(effective_integ_time),
+        )
+    } else {
+        (total_rate, 0.0)
+    };
     apply_correction_to_cor_bytes(
         &mut bytes,
         &header,
         total_delay,
-        total_rate,
+        clock_rate,
         total_acel,
         args.jerk_correct,
         args.snap_correct,
+        rate_cycles_per_sector,
     )?;
     update_station2_clock_header(
         &mut bytes,
         &header,
         total_delay,
-        total_rate,
+        clock_rate,
         total_acel,
         args.jerk_correct,
         args.snap_correct,
@@ -430,7 +460,8 @@ mod tests {
         let mut corrected = original.clone();
         let delay = 1.25f64;
         let rate = -0.002f64;
-        apply_correction_to_cor_bytes(&mut corrected, &header, delay, rate, 0.0, 0.0, 0.0).unwrap();
+        apply_correction_to_cor_bytes(&mut corrected, &header, delay, rate, 0.0, 0.0, 0.0, 0.0)
+            .unwrap();
 
         assert_eq!(&corrected[..256], &original[..256]);
         let stride = sector_size(&header).unwrap();

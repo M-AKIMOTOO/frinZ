@@ -6,7 +6,7 @@
   --in-beam                          in-beam VLBI 用の標準 delay-rate 解析フロー。plot/text/時系列を frinZ/inbeamVLBI/ に自動出力
                                      --plot 時は全面 delay-rate ヒートマップ表示
                                      単一入力では基線全体の残差を測る。較正天体を使う場合は --phase-reference に両入力を渡す。
-  --search [peak|deep|deep2|coherent|group-delay|rate|acel]
+  --search [peak|deep|deep2|coherent|group-delay|fringe|rate|acel]
                                      デフォルト peak（deep2 は coarse 後に rate/delay 軸を交互探索）
   --iter N                           peak/deep/deep2 の反復回数（deep/deep2 は未指定時 4）
   --search group-delay               .cor の1基線相互相関から群遅延とレートを倍精度で同時推定。
@@ -17,8 +17,20 @@
                                      Ambiguity [ns] は有効チャネル間隔から求めた群遅延の繰り返し周期。
                                      --output で *_group_delay*.tsv に保存。Fit 欄に各窓の推定状態を表示。
                                      例  frinZ --input target.cor --search group-delay --length 60 --loop 24 --output
+  --search fringe                    NICT fringe の delay-rate 探索。FFT ピークの周囲9点のコヒーレント和を比較する。
+                                     遅延はサンプル、レートは FFT ビンで 1 から 0.00001 を超える間まで刻み幅を半分にする。
+                                     1レートビンは 1 / (先頭セクターの開始・終了時刻の差 × セクター数) [Hz]。
+                                     等間隔のセクター番号を使い、レート補正は全チャンネルに同じ位相を適用する。
+                                     振幅と SNR は frinZ の出力規約に従う。
   --frequency                        周波数ドメイン処理（未指定は時間ドメイン）
-  --plot                             グラフ出力（--frequency 併用で周波数グラフ）
+  --plot                             描画用のリサンプリングを使ったグラフ出力（--freq 併用で周波数面）
+                                     --rate-padding で描画のレート格子を指定（既定8）。
+  --output-plane                     測定に使った複素FFT格子を1セル1行のTSVで出力。--plot は任意。
+                                     delay-rate は rate_hz / delay_sample / real / imag。
+                                     --freq 併用時は rate_hz / frequency_offset_mhz / frequency_hz / real / imag。
+                                     周波数のオフセット基準は .cor ヘッダーの観測周波数。
+                                     パディング前の格子を使用。--rrange でレートを、遅延面では --drange で遅延を絞る。
+                                     範囲はTSVに記録する座標で指定し、両端を含む。保存先は frinZ/fringe_graph/ 配下。
   --output                           frinZ/fringe_output/... に保存
   --inband <MHz>                     観測帯域を指定幅(MHz, power of 2)で分割。--searchなしは遅延/レート0セルを出力し、--search peak/deep時だけ各サブバンドをサーチ。出力は frinZ/inband/*_inband<幅>MHz.txt（例: *_inband256MHz.txt）
 

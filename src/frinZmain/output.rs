@@ -494,33 +494,38 @@ pub fn format_delay_tsv_row(
 ) -> String {
     let label_segment = label.get(3).copied().unwrap_or("");
     let (delay, rate) = display_delay_rate(results);
-    let mut fields = vec![
+    let mut row = format!(
+        concat!(
+            "{}\t{}\t{}\t{}\t{:.8e}\t{:.1}\t{:.3}\t{}\t{}\t{}\t",
+            "{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.5}\t{}\t{}\t{}\t{}",
+        ),
         format_tsv_epoch(&results.yyyydddhhmmss1),
         sanitize_tsv_field(label_segment),
         sanitize_tsv_field(&results.source_name),
         format_output_length(results.length_f32),
-        format!("{:.8e}", results.delay_max_amp * 100.0),
-        format!("{:.1}", results.delay_snr),
-        format!("{:.3}", results.delay_phase),
+        results.delay_max_amp * 100.0,
+        results.delay_snr,
+        results.delay_phase,
         format_noise_level_percent(results.delay_noise),
         delay,
         rate,
-        format!("{:.3}", results.ant1_az),
-        format!("{:.3}", results.ant1_el),
-        format!("{:.3}", results.ant1_hgt),
-        format!("{:.3}", results.ant2_az),
-        format!("{:.3}", results.ant2_el),
-        format!("{:.3}", results.ant2_hgt),
-        format!("{:.5}", results.mjd),
+        results.ant1_az,
+        results.ant1_el,
+        results.ant1_hgt,
+        results.ant2_az,
+        results.ant2_el,
+        results.ant2_hgt,
+        results.mjd,
         sanitize_tsv_field(rfi_display),
-        if bandpass_applied { "True" } else { "False" }.to_string(),
-        if norm_acf_applied { "True" } else { "False" }.to_string(),
-        obsfreq_mhz.to_string(),
-    ];
+        if bandpass_applied { "True" } else { "False" },
+        if norm_acf_applied { "True" } else { "False" },
+        obsfreq_mhz,
+    );
     if let Some(fit) = &results.group_delay {
-        fields.push(group_delay_fields(fit));
+        row.push('\t');
+        row.push_str(&group_delay_fields(fit));
     }
-    fields.join("\t")
+    row
 }
 
 pub fn format_freq_tsv_row(
@@ -532,30 +537,33 @@ pub fn format_freq_tsv_row(
     obsfreq_mhz: i64,
 ) -> String {
     let label_segment = label.get(3).copied().unwrap_or("");
-    vec![
+    format!(
+        concat!(
+            "{}\t{}\t{}\t{}\t{:.8e}\t{:.1}\t{:.3}\t{:.7}\t{}\t{:+.8e}\t",
+            "{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.5}\t{}\t{}\t{}\t{}",
+        ),
         format_tsv_epoch(&results.yyyydddhhmmss1),
         sanitize_tsv_field(label_segment),
         sanitize_tsv_field(&results.source_name),
         format_output_length(results.length_f32),
-        format!("{:.8e}", results.freq_max_amp * 100.0),
-        format!("{:.1}", results.freq_snr),
-        format!("{:.3}", results.freq_phase),
-        format!("{:.7}", results.freq_freq),
+        results.freq_max_amp * 100.0,
+        results.freq_snr,
+        results.freq_phase,
+        results.freq_freq,
         format_noise_level_percent(results.freq_noise),
-        format!("{:+.8e}", results.corrected_rate + results.residual_rate),
-        format!("{:.3}", results.ant1_az),
-        format!("{:.3}", results.ant1_el),
-        format!("{:.3}", results.ant1_hgt),
-        format!("{:.3}", results.ant2_az),
-        format!("{:.3}", results.ant2_el),
-        format!("{:.3}", results.ant2_hgt),
-        format!("{:.5}", results.mjd),
+        results.corrected_rate + results.residual_rate,
+        results.ant1_az,
+        results.ant1_el,
+        results.ant1_hgt,
+        results.ant2_az,
+        results.ant2_el,
+        results.ant2_hgt,
+        results.mjd,
         sanitize_tsv_field(rfi_display),
-        if bandpass_applied { "True" } else { "False" }.to_string(),
-        if norm_acf_applied { "True" } else { "False" }.to_string(),
-        obsfreq_mhz.to_string(),
-    ]
-    .join("\t")
+        if bandpass_applied { "True" } else { "False" },
+        if norm_acf_applied { "True" } else { "False" },
+        obsfreq_mhz,
+    )
 }
 
 pub fn write_phase_corrected_spectrum_binary(

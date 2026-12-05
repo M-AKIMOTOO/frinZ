@@ -68,6 +68,31 @@ impl PhaseCorrection {
     }
 }
 
+enum PhaseTimes<'a> {
+    Uniform,
+    Recorded {
+        offsets_sec: &'a [f64],
+        channel_origin_bins: f64,
+    },
+}
+
+struct RowPhase {
+    channel_step: C64,
+    channel_factor: C64,
+    row_factor: C32,
+}
+
+impl RowPhase {
+    fn advance(&mut self) {
+        self.channel_factor *= self.channel_step;
+    }
+
+    fn correct(&self, sample: C32) -> C32 {
+        let channel = C32::new(self.channel_factor.re as f32, self.channel_factor.im as f32);
+        sample * (self.row_factor * channel)
+    }
+}
+
 pub fn process_fft(
     complex_vec: &[C32],
     physical_length: i32,
@@ -157,7 +182,52 @@ pub fn process_fft_with_phase_correction_at_frequency(
         sampling_speed,
         rfi_ranges,
         rate_padding,
-        Some(phase),
+        Some((phase, PhaseTimes::Uniform)),
+    )
+}
+
+/// Apply the phase model while loading the rate FFT, using the recorded
+/// sector times instead of correcting a copy of the input spectrum.
+pub(crate) fn process_fft_with_phase_correction_at_times(
+    complex_vec: &[C32],
+    physical_length: i32,
+    fft_point: i32,
+    sampling_speed: i32,
+    rfi_ranges: &[(usize, usize)],
+    rate_padding: u32,
+    rate_hz: f64,
+    delay_samples: f64,
+    acel_hz: f32,
+    jerk_hz_per_s2: f32,
+    snap_hz_per_s3: f32,
+    offsets_sec: &[f64],
+    reference_frequency_hz: f64,
+    channel_origin_bins: f64,
+) -> (Array2<C32>, usize) {
+    let phase = PhaseCorrection {
+        rate_hz,
+        delay_samples,
+        acel_hz,
+        jerk_hz_per_s2,
+        snap_hz_per_s3,
+        effective_integration_length: 1.0,
+        start_time_offset_sec: 0.0,
+        reference_frequency_hz,
+    };
+    process_fft_impl(
+        complex_vec,
+        physical_length,
+        fft_point,
+        sampling_speed,
+        rfi_ranges,
+        rate_padding,
+        Some((
+            phase,
+            PhaseTimes::Recorded {
+                offsets_sec,
+                channel_origin_bins,
+            },
+        )),
     )
 }
 
@@ -168,7 +238,7 @@ fn process_fft_impl(
     sampling_speed: i32,
     rfi_ranges: &[(usize, usize)],
     rate_padding: u32,
-    phase_correction: Option<PhaseCorrection>,
+    phase_correction: Option<(PhaseCorrection, PhaseTimes<'_>)>,
 ) -> (Array2<C32>, usize) {
     let fft_point_half = (fft_point / 2) as usize;
     let rows = if fft_point_half == 0 {
@@ -205,7 +275,11 @@ fn process_fft_impl(
 
     let fft = cached_fft_plan(padding_length, false);
 
-    let mut freq_rate_array = Array2::<C32>::zeros((fft_point_half, padding_length));
+    let mut freq_rate_data = Vec::<C32>::with_capacity(
+        fft_point_half
+            .checked_mul(padding_length)
+            .expect("rate FFT dimensions overflow"),
+    );
     let mut fft_exe = vec![C32::new(0.0, 0.0); padding_length];
     let mut fft_scratch = vec![C32::new(0.0, 0.0); fft.get_inplace_scratch_len()];
     let mut rfi_mask = vec![false; fft_point_half];
@@ -217,64 +291,77 @@ fn process_fft_impl(
         if end < min {
             continue;
         }
-        for masked in &mut rfi_mask[min..=end] {
-            *masked = true;
-        }
+        rfi_mask[min..=end].fill(true);
     }
 
-    let mut phase_factors = phase_correction.and_then(|phase| {
-        build_phase_factors(
+    let mut phase_factors = phase_correction.and_then(|(phase, times)| match times {
+        PhaseTimes::Uniform => {
+            build_phase_factors(phase, signal_rows, sampling_speed as u32, fft_point as u32)
+        }
+        PhaseTimes::Recorded {
+            offsets_sec,
+            channel_origin_bins,
+        } if offsets_sec.len() == signal_rows => build_phase_factors_at_times(
             phase,
-            fft_point_half,
-            signal_rows,
             sampling_speed as u32,
             fft_point as u32,
-        )
+            offsets_sec.iter().copied(),
+            channel_origin_bins,
+        ),
+        PhaseTimes::Recorded { .. } => None,
     });
 
-    for i in 1..fft_point_half {
-        if let Some((channel_steps, channel_factors, _)) = &mut phase_factors {
-            for j in 0..signal_rows {
-                channel_factors[j] *= channel_steps[j];
+    // Channel zero is excluded from the search.
+    freq_rate_data.resize(fft_point_half.min(1) * padding_length, C32::default());
+    for (channel, masked) in rfi_mask.into_iter().enumerate().skip(1) {
+        if masked {
+            if let Some(phases) = &mut phase_factors {
+                for phase in phases {
+                    phase.advance();
+                }
             }
-        }
-        if rfi_mask[i] {
+            freq_rate_data.resize(freq_rate_data.len() + padding_length, C32::default());
             continue;
         }
 
-        for j in 0..signal_rows {
-            let mut sample = complex_vec[j * fft_point_half + i];
-            if let Some((_, channel_factors, row_factors)) = &phase_factors {
-                let channel_factor =
-                    C32::new(channel_factors[j].re as f32, channel_factors[j].im as f32);
-                sample *= row_factors[j] * channel_factor;
+        let samples = complex_vec
+            .chunks_exact(fft_point_half)
+            .map(|row| row[channel]);
+        let (signal, zero_padding) = fft_exe.split_at_mut(signal_rows);
+        if let Some(phases) = &mut phase_factors {
+            for ((value, sample), phase) in signal.iter_mut().zip(samples).zip(phases) {
+                phase.advance();
+                *value = phase.correct(sample);
             }
-            fft_exe[j] = sample;
+        } else {
+            for (value, sample) in signal.iter_mut().zip(samples) {
+                *value = sample;
+            }
         }
-        fft_exe[signal_rows..].fill(C32::new(0.0, 0.0));
+        zero_padding.fill(C32::default());
 
         fft.process_with_scratch(&mut fft_exe, &mut fft_scratch);
 
         let (first_half, second_half) = fft_exe.split_at(fftshift_split);
-        let mut row = freq_rate_array.row_mut(i);
-        for (dst, src) in row
-            .iter_mut()
-            .zip(second_half.iter().chain(first_half.iter()))
-        {
-            *dst = *src * scale_factor;
-        }
+        freq_rate_data.extend(
+            second_half
+                .iter()
+                .chain(first_half)
+                .map(|&bin| bin * scale_factor),
+        );
     }
 
+    let freq_rate_array = Array2::from_shape_vec((fft_point_half, padding_length), freq_rate_data)
+        .expect("rate FFT shape matches its output buffer");
     (freq_rate_array, padding_length)
 }
 
 fn build_phase_factors(
     phase: PhaseCorrection,
-    _fft_point_half: usize,
     rows: usize,
     sampling_speed: u32,
     fft_point: u32,
-) -> Option<(Vec<C64>, Vec<C64>, Vec<C32>)> {
+) -> Option<Vec<RowPhase>> {
     let times_sec = (0..rows).map(|row_idx| {
         row_idx as f64 * phase.effective_integration_length as f64
             + phase.start_time_offset_sec as f64
@@ -288,25 +375,15 @@ fn build_phase_factors_at_times(
     fft_point: u32,
     times_sec: impl ExactSizeIterator<Item = f64>,
     channel_origin_bins: f64,
-) -> Option<(Vec<C64>, Vec<C64>, Vec<C32>)> {
+) -> Option<Vec<RowPhase>> {
     if !phase.is_valid_for(sampling_speed, fft_point) {
         return None;
     }
 
-    let rows = times_sec.len();
     let freq_resolution_hz = sampling_speed as f64 / fft_point as f64;
     let delay_seconds = phase.delay_samples / sampling_speed as f64;
     let use_wideband_rate = phase.reference_frequency_hz.is_finite()
         && phase.reference_frequency_hz.abs() > f64::EPSILON;
-    let temporal_cycles: Vec<f64> = times_sec
-        .map(|time_sec| {
-            phase.rate_hz * time_sec
-                + 0.5 * phase.acel_hz as f64 * time_sec.powi(2)
-                + (phase.jerk_hz_per_s2 as f64 / 6.0) * time_sec.powi(3)
-                + (phase.snap_hz_per_s3 as f64 / 24.0) * time_sec.powi(4)
-        })
-        .collect();
-
     // rate/acel/... are phase derivatives at reference_frequency_hz. For a
     // channel offset f, the Taylor phase is
     //
@@ -314,35 +391,36 @@ fn build_phase_factors_at_times(
     //
     // where P(t)=rate*t + acel*t^2/2 + ... . The f*P(t)/nu_ref term is the
     // delay drift implied by the rate and is important for long integrations.
-    let channel_steps: Vec<C64> = temporal_cycles
-        .iter()
-        .map(|&cycles| {
-            let time_varying_delay = if use_wideband_rate {
-                cycles / phase.reference_frequency_hz
-            } else {
-                0.0
-            };
-            let angle = -2.0 * PI * (delay_seconds + time_varying_delay) * freq_resolution_hz;
-            C64::new(angle.cos(), angle.sin())
-        })
-        .collect();
-
     let origin_hz = channel_origin_bins * freq_resolution_hz;
     let origin_fraction = if use_wideband_rate {
         origin_hz / phase.reference_frequency_hz
     } else {
         0.0
     };
-    let row_factors = temporal_cycles
-        .iter()
-        .map(|&cycles| {
-            let angle = -2.0 * PI * (cycles + origin_hz * delay_seconds + cycles * origin_fraction);
-            C32::new(angle.cos() as f32, angle.sin() as f32)
-        })
-        .collect();
-
-    let channel_factors = vec![C64::new(1.0, 0.0); rows];
-    Some((channel_steps, channel_factors, row_factors))
+    Some(
+        times_sec
+            .map(|time_sec| {
+                let cycles = phase.rate_hz * time_sec
+                    + 0.5 * phase.acel_hz as f64 * time_sec.powi(2)
+                    + (phase.jerk_hz_per_s2 as f64 / 6.0) * time_sec.powi(3)
+                    + (phase.snap_hz_per_s3 as f64 / 24.0) * time_sec.powi(4);
+                let time_varying_delay = if use_wideband_rate {
+                    cycles / phase.reference_frequency_hz
+                } else {
+                    0.0
+                };
+                let step_angle =
+                    -2.0 * PI * (delay_seconds + time_varying_delay) * freq_resolution_hz;
+                let row_angle =
+                    -2.0 * PI * (cycles + origin_hz * delay_seconds + cycles * origin_fraction);
+                RowPhase {
+                    channel_step: C64::new(step_angle.cos(), step_angle.sin()),
+                    channel_factor: C64::new(1.0, 0.0),
+                    row_factor: C32::new(row_angle.cos() as f32, row_angle.sin() as f32),
+                }
+            })
+            .collect(),
+    )
 }
 
 pub fn process_ifft(
@@ -365,14 +443,18 @@ pub fn process_ifft_with_delay_padding(
     delay_padding: usize,
 ) -> Array2<C32> {
     let mut transform = DelayTransform::new(fft_point as usize, delay_padding);
-    let mut delay_rate_array = Array2::<C32>::zeros((padding_length, transform.buffer.len()));
-    for (rate, column) in freq_rate_array.columns().into_iter().enumerate() {
-        let mut row = delay_rate_array.row_mut(rate);
-        for (dst, value) in row.iter_mut().zip(transform.delay_bins(column)) {
-            *dst = value;
-        }
+    let delay_count = transform.buffer.len();
+    let output_len = padding_length
+        .checked_mul(delay_count)
+        .expect("delay IFFT dimensions overflow");
+    assert!(freq_rate_array.ncols() <= padding_length);
+    let mut delay_rate_data = Vec::with_capacity(output_len);
+    for column in freq_rate_array.columns() {
+        delay_rate_data.extend(transform.delay_bins(column));
     }
-    delay_rate_array
+    delay_rate_data.resize(output_len, C32::default());
+    Array2::from_shape_vec((padding_length, delay_count), delay_rate_data)
+        .expect("delay IFFT shape matches its output buffer")
 }
 
 /// Reuse one rate column's IFFT workspace. Both the peak scan and the full
@@ -486,13 +568,11 @@ pub fn apply_phase_correction_in_place_at_frequency(
         start_time_offset_sec,
         reference_frequency_hz,
     };
-    let Some((channel_steps, _, row_factors)) =
-        build_phase_factors(phase, fft_point_half, rows, sampling_speed, fft_point)
-    else {
+    let Some(phases) = build_phase_factors(phase, rows, sampling_speed, fft_point) else {
         return;
     };
 
-    apply_phase_factors_in_place(data, fft_point_half, &channel_steps, &row_factors);
+    apply_phase_factors_in_place(data, fft_point_half, phases);
 }
 
 /// Apply the same wideband Taylor correction at explicitly recorded sector
@@ -529,7 +609,7 @@ pub(crate) fn apply_phase_correction_in_place_at_times(
         start_time_offset_sec: 0.0,
         reference_frequency_hz,
     };
-    let Some((channel_steps, _, row_factors)) = build_phase_factors_at_times(
+    let Some(phases) = build_phase_factors_at_times(
         phase,
         sampling_speed,
         fft_point,
@@ -539,21 +619,14 @@ pub(crate) fn apply_phase_correction_in_place_at_times(
         return;
     };
 
-    apply_phase_factors_in_place(data, fft_point_half, &channel_steps, &row_factors);
+    apply_phase_factors_in_place(data, fft_point_half, phases);
 }
 
-fn apply_phase_factors_in_place(
-    data: &mut [C32],
-    fft_point_half: usize,
-    channel_steps: &[C64],
-    row_factors: &[C32],
-) {
-    for (row_idx, row) in data.chunks_mut(fft_point_half).enumerate() {
-        let mut channel_factor = C64::new(1.0, 0.0);
+fn apply_phase_factors_in_place(data: &mut [C32], fft_point_half: usize, phases: Vec<RowPhase>) {
+    for (row, mut phase) in data.chunks_mut(fft_point_half).zip(phases) {
         for sample in row.iter_mut() {
-            let channel_factor_f32 = C32::new(channel_factor.re as f32, channel_factor.im as f32);
-            *sample *= row_factors[row_idx] * channel_factor_f32;
-            channel_factor *= channel_steps[row_idx];
+            *sample = phase.correct(*sample);
+            phase.advance();
         }
     }
 }
@@ -610,6 +683,74 @@ mod tests {
         for (expected, actual) in expected.iter().zip(actual.iter()) {
             assert!((expected.re - actual.re).abs() < 1.0e-4);
             assert!((expected.im - actual.im).abs() < 1.0e-4);
+        }
+    }
+
+    #[test]
+    fn fused_recorded_time_fft_matches_padded_pre_corrected_fft() {
+        let fft_point = 16;
+        let channels = (fft_point / 2) as usize;
+        let sampling_speed = 32_000_000;
+        let times_sec = [0.0, 0.5, 1.5, 3.0, 3.5];
+        let physical_rows = times_sec.len() as i32;
+        let rate_hz = 0.31;
+        let delay_samples = 1.7;
+        let acel_hz = 0.02;
+        let jerk_hz_per_s2 = 0.0003;
+        let snap_hz_per_s3 = -0.00001;
+        let reference_frequency_hz = 8_400_000_000.0;
+        let channel_origin_bins = 0.25;
+        let rfi_ranges = [(1, 2), (6, 6)];
+        let input: Vec<C32> = (0..7 * channels)
+            .map(|index| C32::new(index as f32 * 0.125 - 3.0, index as f32 * -0.25))
+            .collect();
+        let mut corrected = input.clone();
+        apply_phase_correction_in_place_at_times(
+            &mut corrected[..times_sec.len() * channels],
+            channels,
+            rate_hz,
+            delay_samples,
+            acel_hz,
+            jerk_hz_per_s2,
+            snap_hz_per_s3,
+            sampling_speed as u32,
+            fft_point as u32,
+            &times_sec,
+            reference_frequency_hz,
+            channel_origin_bins,
+        );
+
+        for rate_padding in [1, 2] {
+            let (expected, expected_length) = process_fft(
+                &corrected,
+                physical_rows,
+                fft_point,
+                sampling_speed,
+                &rfi_ranges,
+                rate_padding,
+            );
+            let (actual, actual_length) = process_fft_with_phase_correction_at_times(
+                &input,
+                physical_rows,
+                fft_point,
+                sampling_speed,
+                &rfi_ranges,
+                rate_padding,
+                rate_hz,
+                delay_samples,
+                acel_hz,
+                jerk_hz_per_s2,
+                snap_hz_per_s3,
+                &times_sec,
+                reference_frequency_hz,
+                channel_origin_bins,
+            );
+            assert_eq!(expected_length, actual_length);
+            assert_eq!(expected.dim(), actual.dim());
+            for (expected, actual) in expected.iter().zip(&actual) {
+                assert_eq!(expected.re.to_bits(), actual.re.to_bits());
+                assert_eq!(expected.im.to_bits(), actual.im.to_bits());
+            }
         }
     }
 

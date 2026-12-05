@@ -178,23 +178,25 @@ impl NamedNpz {
             ("pp", meta.pp),
             ("format_version", FORMAT_VERSION),
         ] {
-            let _ = output.add_array(name, "<u4", &[1], 4, value.to_le_bytes());
+            let _ = output.add_array(name, "<u4", &[1], [value.to_le_bytes()]);
         }
         output
     }
-    fn add_array(
+    fn add_array<const ITEM_SIZE: usize>(
         &mut self,
         name: &str,
         descr: &str,
         shape: &[usize],
-        item_size: usize,
-        bytes: impl IntoIterator<Item = u8>,
+        values: impl IntoIterator<Item = [u8; ITEM_SIZE]>,
     ) -> io::Result<()> {
+        const BUFFER_SIZE: usize = 64 * 1024;
+        // Keep each encoded value within a single block.
+        const { assert!(ITEM_SIZE != 0 && BUFFER_SIZE % ITEM_SIZE == 0) };
         if let Some(error) = &self.error {
             return Err(io::Error::new(error.kind(), error.to_string()));
         }
         let result = (|| {
-            let byte_count = shape.iter().try_fold(item_size, |count, &dim| {
+            let byte_count = shape.iter().try_fold(ITEM_SIZE, |count, &dim| {
                 count.checked_mul(dim).ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "NPY shape overflow")
                 })
@@ -209,31 +211,30 @@ impl NamedNpz {
                 npz_options(entry_size, self.compression_level),
             )?;
             writer.write_all(&header)?;
-            let mut buffer = [0u8; 64 * 1024];
-            let mut used = 0;
-            let mut count = 0usize;
-            for byte in bytes {
-                if count == byte_count {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "NPY data length exceeds shape",
-                    ));
+            let mut buffer = [0u8; BUFFER_SIZE];
+            let mut values = values.into_iter();
+            for block_start in (0..byte_count).step_by(buffer.len()) {
+                let block_size = (byte_count - block_start).min(buffer.len());
+                let block = &mut buffer[..block_size];
+                for (index, slot) in block.chunks_exact_mut(ITEM_SIZE).enumerate() {
+                    let Some(value) = values.next() else {
+                        let count = block_start + index * ITEM_SIZE;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("NPY data length {count} bytes does not match {byte_count}"),
+                        ));
+                    };
+                    slot.copy_from_slice(&value);
                 }
-                buffer[used] = byte;
-                used += 1;
-                count += 1;
-                if used == buffer.len() {
-                    writer.write_all(&buffer)?;
-                    used = 0;
-                }
+                writer.write_all(block)?;
             }
-            if count != byte_count {
+            if values.next().is_some() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("NPY data length {count} bytes does not match {byte_count}"),
+                    "NPY data length exceeds shape",
                 ));
             }
-            writer.write_all(&buffer[..used])
+            Ok(())
         })();
         if let Err(error) = &result {
             self.error = Some(io::Error::new(error.kind(), error.to_string()));
@@ -248,13 +249,7 @@ impl NamedNpz {
         name: &str,
         values: impl ExactSizeIterator<Item = f64>,
     ) {
-        let _ = self.add_array(
-            name,
-            "<f8",
-            &[values.len()],
-            8,
-            values.flat_map(f64::to_le_bytes),
-        );
+        let _ = self.add_array(name, "<f8", &[values.len()], values.map(f64::to_le_bytes));
     }
     pub fn add_f32_1d(&mut self, name: &str, values: &[f32]) {
         self.add_f32_series(name, values.iter().copied());
@@ -264,16 +259,15 @@ impl NamedNpz {
         name: &str,
         values: impl ExactSizeIterator<Item = f32>,
     ) {
-        let _ = self.add_array(
-            name,
-            "<f4",
-            &[values.len()],
-            4,
-            values.flat_map(f32::to_le_bytes),
-        );
+        let _ = self.add_array(name, "<f4", &[values.len()], values.map(f32::to_le_bytes));
     }
     pub fn add_u8_1d(&mut self, name: &str, values: &[u8]) {
-        let _ = self.add_array(name, "|u1", &[values.len()], 1, values.iter().copied());
+        let _ = self.add_array(
+            name,
+            "|u1",
+            &[values.len()],
+            values.iter().map(|&value| [value]),
+        );
     }
     pub fn add_u8_2d(
         &mut self,
@@ -281,7 +275,12 @@ impl NamedNpz {
         shape: (usize, usize),
         values: impl IntoIterator<Item = u8>,
     ) -> io::Result<()> {
-        self.add_array(name, "|u1", &[shape.0, shape.1], 1, values)
+        self.add_array(
+            name,
+            "|u1",
+            &[shape.0, shape.1],
+            values.into_iter().map(|value| [value]),
+        )
     }
     pub fn add_complex64_1d(&mut self, name: &str, values: &[num_complex::Complex<f32>]) {
         let _ = self.add_complex64_inner(name, &[values.len()], values.iter().copied());
@@ -296,8 +295,7 @@ impl NamedNpz {
             name,
             "<f4",
             &[shape.0, shape.1],
-            4,
-            values.into_iter().flat_map(|value| value.to_le_bytes()),
+            values.into_iter().map(f32::to_le_bytes),
         )
     }
     pub fn add_complex64_2d(
@@ -318,8 +316,7 @@ impl NamedNpz {
             name,
             "<c8",
             shape,
-            8,
-            values.into_iter().flat_map(|value| {
+            values.into_iter().map(|value| {
                 let mut bytes = [0u8; 8];
                 bytes[..4].copy_from_slice(&value.re.to_le_bytes());
                 bytes[4..].copy_from_slice(&value.im.to_le_bytes());
@@ -343,9 +340,8 @@ impl NamedNpz {
             return Ok(());
         }
         source.seek(SeekFrom::Start(0))?;
-        let mut destination = BufWriter::with_capacity(64 * 1024, File::create(path)?);
-        io::copy(source.get_mut(), &mut destination)?;
-        destination.flush()
+        io::copy(source.get_mut(), &mut File::create(path)?)?;
+        Ok(())
     }
 }
 fn npz_options(entry_size: usize, compression_level: i64) -> SimpleFileOptions {
@@ -369,8 +365,7 @@ pub fn write_named_real_1d_npz(
         "series_count",
         "<u4",
         &[1],
-        4,
-        (series.len() as u32).to_le_bytes(),
+        [(series.len() as u32).to_le_bytes()],
     )?;
     output.write(path)
 }
@@ -406,13 +401,7 @@ fn write_complex_nd(
     output.add_u8_1d("axis1_name", meta.axis1_name.as_bytes());
     output.add_u8_1d("axis1_unit", meta.axis1_unit.as_bytes());
     let shape_values = [shape[0] as u32, shape.get(1).copied().unwrap_or(0) as u32];
-    output.add_array(
-        "shape",
-        "<u4",
-        &[2],
-        4,
-        shape_values.iter().flat_map(|value| value.to_le_bytes()),
-    )?;
+    output.add_array("shape", "<u4", &[2], shape_values.map(u32::to_le_bytes))?;
     output.write(path)
 }
 
@@ -443,6 +432,9 @@ fn tuple_descr(shape: &[usize]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use num_complex::Complex32;
+    use std::io::Read;
+
     #[test]
     fn sidecar_name() {
         assert_eq!(
@@ -470,5 +462,31 @@ mod tests {
         let b = std::fs::read(&p).unwrap();
         assert_eq!(&b[..4], b"PK\x03\x04");
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn complex_entry_keeps_byte_order_across_output_blocks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("plane.npz");
+        let values: Vec<_> = (0..8_193)
+            .map(|index| Complex32::new(f32::from_bits(index), -(index as f32)))
+            .collect();
+        let mut archive = NamedNpz::new(NpyMeta::new("test", 16, 2));
+        archive
+            .add_complex64_2d("plane", (1, values.len()), values.iter().copied())
+            .unwrap();
+        archive.write(&path).unwrap();
+
+        let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        let mut entry = archive.by_name("plane.npy").unwrap();
+        let mut payload = Vec::new();
+        entry.read_to_end(&mut payload).unwrap();
+        let header_len = u32::from_le_bytes(payload[8..12].try_into().unwrap()) as usize;
+        let encoded = &payload[12 + header_len..];
+        assert_eq!(encoded.len(), values.len() * 8);
+        for (value, bytes) in values.iter().zip(encoded.chunks_exact(8)) {
+            assert_eq!(&bytes[..4], &value.re.to_le_bytes());
+            assert_eq!(&bytes[4..], &value.im.to_le_bytes());
+        }
     }
 }

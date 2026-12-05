@@ -25,7 +25,8 @@ use crate::contamination::{
 };
 use crate::fft::{
     apply_phase_correction_in_place_at_frequency, apply_phase_correction_in_place_at_times,
-    cached_fft_plan, process_fft, process_fft_with_phase_correction_at_frequency, process_ifft,
+    cached_fft_plan, process_fft, process_fft_with_phase_correction_at_frequency,
+    process_fft_with_phase_correction_at_times, process_ifft,
 };
 use crate::fits_output::{write_fits_image, FitsAxis, FitsMetadata};
 use crate::header::{available_cor_sectors, parse_header, CorHeader};
@@ -87,29 +88,31 @@ fn write_spectrum_npz(
         .freq_rate_spectrum
         .as_slice()
         .ok_or("freq_rate_spectrum is not contiguous")?;
-    let axis: Vec<f64> = if results.freq_range.len() == spectrum.len() {
-        results
-            .freq_range
-            .iter()
-            .map(|value| *value as f64)
-            .collect()
-    } else {
-        (0..spectrum.len()).map(|index| index as f64).collect()
-    };
     let npz_path = npz_sidecar_path(output_path, flag);
-    let real: Vec<f64> = spectrum.iter().map(|value| value.re as f64).collect();
-    let imag: Vec<f64> = spectrum.iter().map(|value| value.im as f64).collect();
-    let amplitude: Vec<f64> = spectrum.iter().map(|value| value.norm() as f64).collect();
-    let phase_deg: Vec<f64> = spectrum
-        .iter()
-        .map(|value| crate::utils::safe_arg(value).to_degrees() as f64)
-        .collect();
     let mut npz = NamedNpz::new(NpyMeta::new(flag, fft_point, pp));
-    npz.add_f64_1d("frequency_mhz", &axis);
-    npz.add_f64_1d("real", &real);
-    npz.add_f64_1d("imag", &imag);
-    npz.add_f64_1d("amplitude", &amplitude);
-    npz.add_f64_1d("phase_deg", &phase_deg);
+    if results.freq_range.len() == spectrum.len() {
+        npz.add_f64_series(
+            "frequency_mhz",
+            results.freq_range.iter().map(|&x| x as f64),
+        );
+    } else {
+        npz.add_f64_series(
+            "frequency_mhz",
+            (0..spectrum.len()).map(|index| index as f64),
+        );
+    }
+    npz.add_f64_series("real", spectrum.iter().map(|value| value.re as f64));
+    npz.add_f64_series("imag", spectrum.iter().map(|value| value.im as f64));
+    npz.add_f64_series(
+        "amplitude",
+        spectrum.iter().map(|value| value.norm() as f64),
+    );
+    npz.add_f64_series(
+        "phase_deg",
+        spectrum
+            .iter()
+            .map(|value| safe_arg(value).to_degrees() as f64),
+    );
     npz.write(&npz_path)?;
     Ok(npz_path)
 }
@@ -1104,7 +1107,7 @@ pub fn process_cor_file(
         // Plot grids may oversample the rate axis by zero-padding the row FFT.
         // Keep this second transform isolated from the native-resolution plane
         // used for all reported measurements and search decisions.
-        let plot_products = if render_plane_plot {
+        let build_plot_products = |complex_vec: &[C32]| {
             let plot_args = {
                 let mut plot_args = loop_args.clone();
                 plot_args.rate_padding = args.rate_padding.max(1);
@@ -1127,37 +1130,30 @@ pub fn process_cor_file(
             };
             let (mut plot_freq_rate_array, plot_padding_length) =
                 if let Some(Ok(fit)) = analysis_results.group_delay {
-                    let mut corrected = complex_vec.to_vec();
                     let epoch = sector_time_offsets[0];
                     let times: Vec<_> = sector_time_offsets
                         .iter()
                         .map(|time| time - epoch)
                         .collect();
-                    apply_phase_correction_in_place_at_times(
-                        &mut corrected,
-                        fft_point_half_used,
-                        fit.rate_hz,
-                        fit.delay_samples,
-                        0.0,
-                        0.0,
-                        0.0,
-                        header.sampling_speed as u32,
-                        effective_fft_point as u32,
-                        &times,
-                        header.observing_frequency,
-                        channel_origin_bins,
-                    );
-                    process_fft(
-                        &corrected,
+                    process_fft_with_phase_correction_at_times(
+                        complex_vec,
                         physical_length,
                         effective_fft_point,
                         header.sampling_speed,
                         &rfi_ranges,
                         plot_args.rate_padding,
+                        fit.rate_hz,
+                        fit.delay_samples,
+                        0.0,
+                        0.0,
+                        0.0,
+                        &times,
+                        header.observing_frequency,
+                        channel_origin_bins,
                     )
                 } else if plot_delay_correction != 0.0 || plot_rate_correction != 0.0 {
                     process_fft_with_phase_correction_at_frequency(
-                        &complex_vec,
+                        complex_vec,
                         physical_length,
                         effective_fft_point,
                         processing_header.sampling_speed,
@@ -1174,7 +1170,7 @@ pub fn process_cor_file(
                     )
                 } else {
                     process_fft(
-                        &complex_vec,
+                        complex_vec,
                         physical_length,
                         effective_fft_point,
                         processing_header.sampling_speed,
@@ -1196,11 +1192,43 @@ pub fn process_cor_file(
                 }
             }
 
-            let mut pre_bandpass_freq_rate_array = if render_plane_plot && bandpass_data.is_some() {
-                Some(plot_freq_rate_array.clone())
-            } else {
-                None
+            let skip_plot_delay_ifft =
+                args.frequency && args.drange.is_empty() && !has_histogram_mode(&args.rfi);
+            let build_plot_delay_plane = |frequencies: &Array2<C32>| {
+                let mut delay_plane = if skip_plot_delay_ifft {
+                    Array2::zeros((1, 1))
+                } else {
+                    process_ifft(frequencies, effective_fft_point, plot_padding_length)
+                };
+                if let Some(mask) = plot_args.rfi_npz_mask.as_deref() {
+                    let (rate_count, delay_count) = delay_plane.dim();
+                    if let Some(values) = delay_plane.as_slice_mut() {
+                        mask.apply_delay_rate(
+                            values,
+                            rate_count,
+                            delay_count,
+                            effective_integ_time,
+                            effective_fft_point,
+                        );
+                    }
+                }
+                delay_plane
             };
+
+            let pre_bandpass_analysis_results = bandpass_data.as_ref().map(|_| {
+                let pre_bandpass_delay_rate = build_plot_delay_plane(&plot_freq_rate_array);
+                analyze_results(
+                    &plot_freq_rate_array,
+                    &pre_bandpass_delay_rate,
+                    &processing_header,
+                    current_length,
+                    effective_integ_time,
+                    &current_obs_time,
+                    plot_padding_length,
+                    &plot_args,
+                    None,
+                )
+            });
             if let Some(bp_data) = &bandpass_data {
                 apply_bandpass_correction(&mut plot_freq_rate_array, bp_data);
             }
@@ -1252,29 +1280,7 @@ pub fn process_cor_file(
                 }
             }
 
-            let skip_plot_delay_ifft =
-                args.frequency && args.drange.is_empty() && !has_histogram_mode(&args.rfi);
-            let mut plot_delay_rate = if skip_plot_delay_ifft {
-                Array2::zeros((1, 1))
-            } else {
-                process_ifft(
-                    &plot_freq_rate_array,
-                    effective_fft_point,
-                    plot_padding_length,
-                )
-            };
-            if let Some(mask) = plot_args.rfi_npz_mask.as_deref() {
-                let (rate_count, delay_count) = plot_delay_rate.dim();
-                if let Some(values) = plot_delay_rate.as_slice_mut() {
-                    mask.apply_delay_rate(
-                        values,
-                        rate_count,
-                        delay_count,
-                        effective_integ_time,
-                        effective_fft_point,
-                    );
-                }
-            }
+            let mut plot_delay_rate = build_plot_delay_plane(&plot_freq_rate_array);
             if let Some(histogram) = histogram_result.as_ref() {
                 let native_rates = &analysis_results.rate_range;
                 let native_rate_step = native_rates
@@ -1323,52 +1329,12 @@ pub fn process_cor_file(
                 None,
             );
 
-            let pre_bandpass_analysis_results =
-                if let Some(pre_bandpass_freq_rate) = pre_bandpass_freq_rate_array.as_mut() {
-                    let mut pre_bandpass_delay_rate = if skip_plot_delay_ifft {
-                        Array2::zeros((1, 1))
-                    } else {
-                        process_ifft(
-                            pre_bandpass_freq_rate,
-                            effective_fft_point,
-                            plot_padding_length,
-                        )
-                    };
-                    if let Some(mask) = plot_args.rfi_npz_mask.as_deref() {
-                        let (rate_count, delay_count) = pre_bandpass_delay_rate.dim();
-                        if let Some(values) = pre_bandpass_delay_rate.as_slice_mut() {
-                            mask.apply_delay_rate(
-                                values,
-                                rate_count,
-                                delay_count,
-                                effective_integ_time,
-                                effective_fft_point,
-                            );
-                        }
-                    }
-                    Some(analyze_results(
-                        pre_bandpass_freq_rate,
-                        &pre_bandpass_delay_rate,
-                        &processing_header,
-                        current_length,
-                        effective_integ_time,
-                        &current_obs_time,
-                        plot_padding_length,
-                        &plot_args,
-                        None,
-                    ))
-                } else {
-                    None
-                };
-
-            Some((
+            (
                 plot_analysis_results,
                 plot_freq_rate_array,
                 plot_delay_rate,
                 pre_bandpass_analysis_results,
-            ))
-        } else {
-            None
+            )
         };
 
         let label_str: Vec<&str> = label.iter().map(|s| s.as_str()).collect();
@@ -1550,25 +1516,25 @@ pub fn process_cor_file(
                 current_length,
                 effective_integ_time,
             )?;
-            let time_axis: Vec<f64> = (0..usable_rows)
-                .map(|row| row as f64 * effective_integ_time as f64)
-                .collect();
-            let channel_width_mhz =
-                processing_header.sampling_speed as f64 / effective_fft_point as f64 / 1.0e6;
-            let frequency_axis: Vec<f64> = (0..fft_point_half)
-                .map(|channel| {
-                    processing_header.observing_frequency / 1.0e6
-                        + channel as f64 * channel_width_mhz
-                })
-                .collect();
             let dynamic_npz = if args.npz {
                 let mut npz = NamedNpz::new(NpyMeta::new(
                     "dynamic_spectrum",
                     effective_fft_point as u32,
                     processing_header.number_of_sector as u32,
                 ));
-                npz.add_f64_1d("time_s", &time_axis);
-                npz.add_f64_1d("frequency_mhz", &frequency_axis);
+                npz.add_f64_series(
+                    "time_s",
+                    (0..usable_rows).map(|row| row as f64 * effective_integ_time as f64),
+                );
+                let channel_width_mhz =
+                    processing_header.sampling_speed as f64 / effective_fft_point as f64 / 1.0e6;
+                npz.add_f64_series(
+                    "frequency_mhz",
+                    (0..fft_point_half).map(|channel| {
+                        processing_header.observing_frequency / 1.0e6
+                            + channel as f64 * channel_width_mhz
+                    }),
+                );
                 npz.add_complex64_2d(
                     "spectrum",
                     spectrum_array.dim(),
@@ -1612,19 +1578,19 @@ pub fn process_cor_file(
                 current_length,
                 effective_integ_time,
             )?;
-            let delay_axis: Vec<f64> = (0..fft_point_usize)
-                .map(|index| -(fft_point_usize as f64 / 2.0) + 1.0 + index as f64)
-                .collect();
             if let Some(mut npz) = dynamic_npz {
-                npz.add_f64_1d("delay_sample", &delay_axis);
+                npz.add_f64_series(
+                    "delay_sample",
+                    (0..fft_point_usize)
+                        .map(|index| -(fft_point_usize as f64 / 2.0) + 1.0 + index as f64),
+                );
                 npz.add_f32_2d("lag_amplitude", lag_data.dim(), lag_data.iter().copied())?;
                 npz.write(&output_path_freq.with_extension("npz"))?;
                 let _ = fs::remove_file(output_path_lag.with_extension("npz"));
             }
         }
 
-        // The time-domain samples are no longer needed by plots or exporters.
-        drop(complex_vec);
+        let plot_input = render_plane_plot.then_some(complex_vec);
 
         // Search runs on data after the manual delay/rate correction, so the
         // Res-Delay and Res-Rate columns must report only the newly estimated
@@ -2019,16 +1985,17 @@ pub fn process_cor_file(
             println!("# Complex plane TSV written to {:?}", path);
         }
 
-        if render_plane_plot {
+        drop((freq_rate_array, delay_rate_2d_data_comp));
+        if let Some(plot_input) = plot_input {
             if let Some(plot_dir) = &plot_dir {
+                let plot_products = build_plot_products(&plot_input);
+                drop(plot_input);
                 let (
                     plot_analysis_results,
                     plot_freq_rate_array,
                     plot_delay_rate_2d_data_comp,
                     plot_pre_bandpass_results,
-                ) = plot_products
-                    .as_ref()
-                    .expect("plot products are built when --plot is enabled");
+                ) = &plot_products;
                 let product = if args.frequency {
                     "freq_rate_search"
                 } else {
@@ -2039,24 +2006,20 @@ pub fn process_cor_file(
                 let output_filename = plot_dir.join(format!("{output_stem}.png"));
 
                 if args.npz && !args.frequency {
-                    let rate_axis: Vec<f64> = plot_analysis_results
-                        .rate_range
-                        .iter()
-                        .map(|&v| v as f64)
-                        .collect();
-                    let delay_axis: Vec<f64> = plot_analysis_results
-                        .delay_range
-                        .iter()
-                        .map(|&v| v as f64)
-                        .collect();
                     let npz_path = npz_sidecar_path(&output_filename, "plot_delay_rate");
                     let mut npz = NamedNpz::new(NpyMeta::new(
                         "plot_delay_rate",
                         effective_fft_point as u32,
                         processing_header.number_of_sector as u32,
                     ));
-                    npz.add_f64_1d("rate_hz", &rate_axis);
-                    npz.add_f64_1d("delay_sample", &delay_axis);
+                    npz.add_f64_series(
+                        "rate_hz",
+                        plot_analysis_results.rate_range.iter().map(|&x| x as f64),
+                    );
+                    npz.add_f64_series(
+                        "delay_sample",
+                        plot_analysis_results.delay_range.iter().map(|&x| x as f64),
+                    );
                     npz.add_complex64_2d(
                         "delay_rate",
                         plot_delay_rate_2d_data_comp.dim(),
@@ -2065,24 +2028,20 @@ pub fn process_cor_file(
                     npz.write(&npz_path)?;
                 } else if args.npz {
                     let freq_rate = plot_freq_rate_array;
-                    let frequency_axis: Vec<f64> = plot_analysis_results
-                        .freq_range
-                        .iter()
-                        .map(|&v| v as f64)
-                        .collect();
-                    let rate_axis: Vec<f64> = plot_analysis_results
-                        .rate_range
-                        .iter()
-                        .map(|&v| v as f64)
-                        .collect();
                     let npz_path = npz_sidecar_path(&output_filename, "plot_freq_rate");
                     let mut npz = NamedNpz::new(NpyMeta::new(
                         "plot_freq_rate",
                         effective_fft_point as u32,
                         processing_header.number_of_sector as u32,
                     ));
-                    npz.add_f64_1d("frequency_mhz", &frequency_axis);
-                    npz.add_f64_1d("rate_hz", &rate_axis);
+                    npz.add_f64_series(
+                        "frequency_mhz",
+                        plot_analysis_results.freq_range.iter().map(|&x| x as f64),
+                    );
+                    npz.add_f64_series(
+                        "rate_hz",
+                        plot_analysis_results.rate_range.iter().map(|&x| x as f64),
+                    );
                     npz.add_complex64_2d("freq_rate", freq_rate.dim(), freq_rate.iter().copied())?;
                     npz.write(&npz_path)?;
                 }

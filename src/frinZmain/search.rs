@@ -610,9 +610,7 @@ mod deep {
     use crate::analysis::{analyze_results, AnalysisResults};
     use crate::args::Args;
     use crate::bandpass::{apply_bandpass_gains, bandpass_gains};
-    use crate::fft::{
-        apply_phase_correction_in_place_at_times, process_fft, process_ifft, DelayTransform,
-    };
+    use crate::fft::{process_fft_with_phase_correction_at_times, process_ifft, DelayTransform};
     use crate::header::CorHeader;
     use crate::rfi::has_histogram_mode;
     use crate::utils::{
@@ -792,48 +790,22 @@ mod deep {
             } else {
                 self.complex_vec
             };
-            let (mut freq_rate_array, padding_length) = if rate == 0.0
-                && delay == 0.0
-                && self.args.acel_correct == 0.0
-                && self.args.jerk_correct == 0.0
-                && self.args.snap_correct == 0.0
-            {
-                process_fft(
-                    input,
-                    self.physical_length,
-                    self.effective_fft_point,
-                    self.header.sampling_speed,
-                    self.rfi_ranges,
-                    RATE_PADDING,
-                )
-            } else {
-                let mut corrected = input.to_vec();
-                // Library callers may append zero-padding rows. Only the
-                // physical rows have epochs; including padding makes the
-                // correction helper reject the entire phase model.
-                apply_phase_correction_in_place_at_times(
-                    &mut corrected[..physical_samples],
-                    (self.effective_fft_point / 2) as usize,
-                    rate,
-                    delay,
-                    self.args.acel_correct,
-                    self.args.jerk_correct,
-                    self.args.snap_correct,
-                    self.header.sampling_speed as u32,
-                    self.effective_fft_point as u32,
-                    self.phase_times,
-                    self.reference_frequency_hz,
-                    self.args.channel_origin_bins,
-                );
-                process_fft(
-                    &corrected,
-                    self.physical_length,
-                    self.effective_fft_point,
-                    self.header.sampling_speed,
-                    self.rfi_ranges,
-                    RATE_PADDING,
-                )
-            };
+            let (mut freq_rate_array, padding_length) = process_fft_with_phase_correction_at_times(
+                input,
+                self.physical_length,
+                self.effective_fft_point,
+                self.header.sampling_speed,
+                self.rfi_ranges,
+                RATE_PADDING,
+                rate,
+                delay,
+                self.args.acel_correct,
+                self.args.jerk_correct,
+                self.args.snap_correct,
+                self.phase_times,
+                self.reference_frequency_hz,
+                self.args.channel_origin_bins,
+            );
             if let Some(mask) = self.args.rfi_npz_mask.as_deref() {
                 let (frequency_count, rate_count) = freq_rate_array.dim();
                 if let Some(values) = freq_rate_array.as_slice_mut() {
@@ -1200,10 +1172,10 @@ mod deep {
                 best.1 = 0.0;
                 &directions[1..2]
             };
-            let mut spectra = vec![
-                vec![Complex::default(); self.effective_fft_point as usize / 2];
-                rate_directions.len()
-            ];
+            let channel_count = self.effective_fft_point as usize / 2;
+            let mut spectra =
+                vec![(None, vec![Complex::default(); channel_count]); rate_directions.len()];
+            let center_rate_index = rate_directions.len() / 2;
             let pool = search_pool(determine_effective_cpu_count(cpu_count))?;
             let mut scale = 1.0;
             let mut found_candidate = false;
@@ -1215,13 +1187,16 @@ mod deep {
                         .par_iter_mut()
                         .zip(rate_directions)
                         .enumerate()
-                        .filter_map(|(rate_index, (spectrum, &direction))| {
+                        .filter_map(|(rate_index, ((cached_rate, spectrum), &direction))| {
                             let rate_bin = best.1 + direction * scale;
                             let rate = rate_bin / duration;
                             if !in_window(rate as f32, rate_bounds) {
                                 return None;
                             }
-                            self.coherent_spectrum_at_rate(rate, spectrum);
+                            if *cached_rate != Some(rate.to_bits()) {
+                                self.coherent_spectrum_at_rate(rate, spectrum);
+                                *cached_rate = Some(rate.to_bits());
+                            }
                             directions
                                 .iter()
                                 .enumerate()
@@ -1243,9 +1218,11 @@ mod deep {
                         })
                         .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
                 });
-                if let Some((_, _, peak)) = candidate {
+                if let Some((_, std::cmp::Reverse((_, rate_index)), peak)) = candidate {
                     best = peak;
                     found_candidate = true;
+                    // The winning rate is the center of the next refinement grid.
+                    spectra.swap(center_rate_index, rate_index);
                 }
                 scale *= 0.5;
             }

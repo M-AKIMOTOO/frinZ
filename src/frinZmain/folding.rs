@@ -1,5 +1,7 @@
 // Folding kernels retain explicit timing and phase parameters.
 #![allow(clippy::too_many_arguments)]
+use crate::plot_bitmap::PlotBitmap;
+use crate::png_compress::CompressQuality;
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use num_complex::{Complex, Complex64};
 use plotters::prelude::*;
@@ -15,7 +17,6 @@ use crate::fft::apply_phase_correction_in_place_at_times;
 use crate::header::{available_cor_sectors, parse_header};
 use crate::input_support::open_input_data;
 use crate::npy_output::{npz_sidecar_path, NamedNpz, NpyMeta};
-use crate::png_compress::{compress_png_with_mode, CompressQuality};
 use crate::read::{read_sector_metadata, read_visibility_data};
 use crate::rfi::{flagged_channels, parse_rfi_ranges};
 use crate::utils::{parse_flag_time, seconds_between};
@@ -501,7 +502,9 @@ fn plot_folding_profile(
         ymax += margin;
     }
 
-    let root = BitMapBackend::new(output_path, (1280, 720)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (1280, 720))
+        .with_legacy_compression(CompressQuality::Low)
+        .into_drawing_area();
     root.fill(&WHITE)?;
     let mut chart = ChartBuilder::on(&root)
         .margin(20)
@@ -568,7 +571,6 @@ fn plot_folding_profile(
         .draw()?;
 
     root.present()?;
-    compress_png_with_mode(output_path, CompressQuality::Low);
     Ok(())
 }
 

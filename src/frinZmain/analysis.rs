@@ -10,6 +10,7 @@ use crate::header::CorHeader;
 use crate::utils::{
     delay_rate_mask_bounds, in_delay_rate_mask, in_window, mjd_cal, noise_level,
     positive_or_epsilon, radec2azalt, rate_cal, rate_delay_to_lm, safe_arg, uvw_cal, window_bounds,
+    NoiseSum,
 };
 
 type C32 = Complex<f32>;
@@ -79,7 +80,7 @@ fn refine_peak_3x3_quadratic(
     let fxy = 0.25 * (f_pp - f_pm - f_mp + f_mm);
 
     let det = fxx * fyy - fxy * fxy;
-    if !det.is_finite() || det.abs() < 1e-12 {
+    if !det.is_finite() || det <= 64.0 * f64::EPSILON * fxx.abs().max(fyy.abs()).powi(2) {
         return None;
     }
     // Negative definite Hessian is required for a local maximum.
@@ -225,7 +226,7 @@ pub fn analyze_results(
     let rate_window = window_bounds(&args.rrange);
     let freq_window = window_bounds(&args.frange);
     let keep_delay_profiles = args.plot && !args.frequency;
-    let keep_freq_profiles = args.plot && args.frequency;
+    let keep_freq_profiles = (args.plot && args.frequency) || !args.multi_sideband.is_empty();
     let keep_freq_spectrum =
         args.frequency || args.spectrum || args.bandpass_table || !args.multi_sideband.is_empty();
     let skip_delay_plane_analysis =
@@ -273,12 +274,12 @@ pub fn analyze_results(
     } else if matches!(search_mode, Some("peak") | Some("deep") | Some("deep2")) {
         // Case 2: --search or --search_deep is specified, no window. Find the global maximum.
         let (mut max_power, mut max_r_idx, mut max_d_idx) = (0.0f32, 0, 0);
-        let mut noise_abs_dev_sum = 0.0f32;
+        let mut noise_abs_dev_sum: NoiseSum = 0.0;
         let mut noise_count = 0usize;
         for r_idx in 0..delay_rate_array.shape()[0] {
             for d_idx in 0..delay_rate_array.shape()[1] {
                 let value = delay_rate_array[[r_idx, d_idx]];
-                noise_abs_dev_sum += (value - delay_array_mean).norm();
+                noise_abs_dev_sum += (value - delay_array_mean).norm() as NoiseSum;
                 noise_count += 1;
                 if in_delay_rate_mask(delay_range[d_idx], rate_range[r_idx], delay_rate_mask) {
                     continue;
@@ -292,7 +293,8 @@ pub fn analyze_results(
             }
         }
         if noise_count > 0 {
-            delay_noise_raw_from_peak_scan = Some(noise_abs_dev_sum / noise_count as f32);
+            delay_noise_raw_from_peak_scan =
+                Some((noise_abs_dev_sum / noise_count as NoiseSum) as f32);
         }
         (max_r_idx, max_d_idx)
     } else if delay_rate_mask.is_some() {
@@ -505,15 +507,15 @@ pub fn analyze_results(
                 }
             }
             let noise_mean = noise_sum / noise_count as f32;
-            let mut noise_abs_dev_sum = 0.0f32;
+            let mut noise_abs_dev_sum: NoiseSum = 0.0;
             for row in freq_rate_array.rows() {
                 for (&value, &included) in row.iter().zip(&noise_rates) {
                     if included {
-                        noise_abs_dev_sum += (value - noise_mean).norm();
+                        noise_abs_dev_sum += (value - noise_mean).norm() as NoiseSum;
                     }
                 }
             }
-            noise_abs_dev_sum / noise_count as f32
+            (noise_abs_dev_sum / noise_count as NoiseSum) as f32
         } else {
             // Fallback to old method if no noise region is found
             eprintln!("Warning: Could not find noise region for frequency SNR calculation. Falling back to old method.");
@@ -750,5 +752,36 @@ pub fn analyze_results(
         rate_range,
         l_coord,
         m_coord,
+    }
+}
+
+#[cfg(test)]
+mod precision_tests {
+    use super::*;
+
+    #[test]
+    fn weak_peak_preserves_sub_bin_position() {
+        let axis = [-1., 0., 1.];
+        for scale in [1.0, 1e-8] {
+            let plane = Array2::from_shape_fn((3, 3), |(r, d)| {
+                let x = d as f32 - 1.25;
+                let y = r as f32 - 0.875;
+                C32::new(scale * (6.0 - x * x - y * y), 0.0)
+            });
+            let (delay, rate) =
+                refine_peak_3x3_quadratic(&plane, 1, 1, &axis, &arr1(&axis), &[], &[], None)
+                    .unwrap();
+            assert!((delay - 0.25).abs() < 1e-5);
+            assert!((rate + 0.125).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "precise-noise")]
+    fn noise_retains_small_deviations_after_large_values() {
+        let mut plane = Array2::from_elem((1, 4096), C32::new(1e-8, 0.0));
+        plane[[0, 0]] = C32::new(1.0, 0.0);
+        let expected = ((1.0 + 4095.0 * 1e-8) / 4096.0) as f32;
+        assert_eq!(noise_level(plane.view(), C32::default()), expected);
     }
 }

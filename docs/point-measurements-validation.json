@@ -1,0 +1,468 @@
+{
+  "numpy": "1.26.4",
+  "trials_per_mode": 512,
+  "seed": 317120,
+  "parameters": [
+    "l_mas",
+    "m_mas",
+    "amplitude"
+  ],
+  "truth": [
+    1.7,
+    -1.2,
+    0.4
+  ],
+  "executable_sha256": "28ba3cd357c1ec780c270c62bd1b9ce5db95cf5e217f6f3be6a33ac1f407da32",
+  "script_sha256": "43f1eccfbbef717da3ad745fda707bb81c836e2d75a162236f3210f965771def",
+  "results": {
+    "phase": {
+      "args": "--imaging",
+      "first_output_sha256": "667cbeb8c66c1b9cba2cc6c01ffeede7e0a8f0d2624f950cfc157f81fc114240",
+      "first_estimate": [
+        1.6993712605177338,
+        -1.2000268155095097,
+        0.4000983008576109
+      ],
+      "first_standard_error": [
+        0.0006292727908170673,
+        0.00019766205724101423,
+        0.00010420521235326003
+      ],
+      "mean_bias": [
+        -5.467137129343052e-05,
+        1.4829507017724303e-05,
+        5.100881078752995e-06
+      ],
+      "empirical_rms": [
+        0.0007033593481449585,
+        0.00031075801330695445,
+        0.00012147213486249176
+      ],
+      "mean_standard_error": [
+        0.0007113905723062081,
+        0.000317429147238269,
+        0.0001136077710596497
+      ],
+      "mean_z": [
+        -0.07042151484602245,
+        0.06493950358993943,
+        0.04078515900869904
+      ],
+      "rms_z": [
+        1.1386293663445122,
+        1.1639130238064463,
+        1.1497870027042394
+      ],
+      "within_one_se": [
+        0.671875,
+        0.65234375,
+        0.630859375
+      ]
+    },
+    "rate": {
+      "args": "--fringe-rate-mapping lag:10",
+      "first_output_sha256": "ebe068c9c0e142dc0c3eaf9d8b8ce1cfe3e462644e631fea9baff5a836a355e9",
+      "first_estimate": [
+        1.6648399427296736,
+        -1.2803325576500537,
+        0.3998394853840114
+      ],
+      "first_standard_error": [
+        0.015043017553565723,
+        0.08617164746732565,
+        9.575279692805779e-05
+      ],
+      "mean_bias": [
+        -0.0010701067253543425,
+        -0.003332603431568963,
+        3.438133435230777e-06
+      ],
+      "empirical_rms": [
+        0.026418214644082727,
+        0.08951829560076797,
+        0.00011221539828749468
+      ],
+      "mean_standard_error": [
+        0.02802757518927123,
+        0.09681542525335081,
+        0.00011561067902213501
+      ],
+      "mean_z": [
+        -0.029808256948917068,
+        -0.04005533327284078,
+        0.031326826520180616
+      ],
+      "rms_z": [
+        1.0977083044108806,
+        1.0406318611983905,
+        1.0172029088026222
+      ],
+      "within_one_se": [
+        0.7109375,
+        0.69140625,
+        0.69921875
+      ]
+    },
+    "reference": {
+      "args": "--in-beam --reference-cor ref.cor",
+      "first_output_sha256": "efaa49b48b4526d9988078d0462859a75809d8d659d2b7beee117463e869c9b0",
+      "first_estimate": [
+        1.7008308642665269,
+        -1.2007280842689392,
+        0.39983136577852246
+      ],
+      "first_standard_error": [
+        0.001102677413381059,
+        0.00027615569410195244,
+        0.00011534869789805805
+      ],
+      "mean_bias": [
+        5.887542687807272e-05,
+        -6.076349176147456e-06,
+        -5.424506831276134e-06
+      ],
+      "empirical_rms": [
+        0.0007425783262124347,
+        0.000324789641676254,
+        0.00011881476574283456
+      ],
+      "mean_standard_error": [
+        0.0007369037676282504,
+        0.00031676699932877566,
+        0.00011450992001898268
+      ],
+      "mean_z": [
+        0.10646365248597894,
+        -0.040800356378766875,
+        -0.03947443242288941
+      ],
+      "rms_z": [
+        1.2303396880097854,
+        1.1965386375294327,
+        1.1027765972714685
+      ],
+      "within_one_se": [
+        0.650390625,
+        0.6328125,
+        0.65234375
+      ]
+    }
+  },
+  "observations": {
+    "ORTN_GMRT1_2025134120143_J0953+0755_T64.cor": {
+      "sha256": "0d26c947a16e6fbd7893119db56a9aca93236b5b53c58171fd5fb1dd69f02568",
+      "--imaging": {
+        "rejected": "Error: Insufficient coherent amplitude for a position (block statistic 4.36 < 5)"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Need at least four populated time blocks. Reduce --point-blocks or lag, or increase the time span."
+      }
+    },
+    "YAMAGU32_HITACH32_2025302081500_yi-corr.cor": {
+      "sha256": "fa728b5655272a25cc2a6f2ed2f96a33370272438de09a26baec04c04e1cdef4",
+      "--imaging": {
+        "rejected": "Error: Trial point is not in a concave peak"
+      },
+      "--frmap lag:2": {
+        "output_sha256": "76707ec39594bafec958a8cc8b76213688e49a0635b5ac54b7627c8575bba122"
+      }
+    },
+    "YAMAGU32_YAMAGU32_2025309150600T2025310003600_x_cormerge.cor": {
+      "sha256": "35732a6b73d2e865e7848cff7090d5bb836999faf57d2043ed53f8ed924b1333",
+      "--imaging": {
+        "rejected": "Error: An autocorrelation cannot constrain a sky position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: An autocorrelation cannot constrain a sky position"
+      }
+    },
+    "YAMAGU32_YAMAGU32_2026155123000_c.cor": {
+      "sha256": "de212c2152d54251ca8015fa441262b415b64b990b63a1c1422c2155c1d49ed5",
+      "--imaging": {
+        "rejected": "Error: An autocorrelation cannot constrain a sky position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: An autocorrelation cannot constrain a sky position"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2021156183500_all.cor": {
+      "sha256": "5ec14150bee26dcf625461658086101d32ce628e8457ce9be54c8ab1a410de6d",
+      "--imaging": {
+        "rejected": "Error: Trial point is not in a concave peak"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2023266071400_x.cor": {
+      "sha256": "52bd237f13c5ed09659193827158b41ec0d07b136448de16f38cba6a1bc662c5",
+      "--imaging": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Trial point is not in a concave peak"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2023266071600_x.cor": {
+      "sha256": "f675a65b6976265182fffa425888a058f9d228fada6fcac82235864aa2b04be6",
+      "--imaging": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2025309150600T2025310003600_x_cormerge.cor": {
+      "sha256": "d2dbbefb43f5c8ba43cb546f682412d02fcc48e6fce4809bf3dfb8541f6b879d",
+      "--imaging": {
+        "rejected": "Error: Trial point is not in a concave peak"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2026019023400_c.cor": {
+      "sha256": "67b533e6ba7aef6cb2ad42b36f1adf77795db174304db6815d73e856a1a2a6ac",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "output_sha256": "f498fd763bb3d918a54d3e63749c8cae8f99612bfc70a56cb9d0cb808a28829c"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2026019023400_x.cor": {
+      "sha256": "79d40e64da8a223332b116b691cba935f09b399d3ea3cbaf8b40591811106883",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "output_sha256": "dcdbd57985f512ba96047791a70314a1793e855bce9727aaca6493d93a7a485f"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2026019025900_c.cor": {
+      "sha256": "095b4a70bff4de5b647f6659cc3b31d5d8a7149e765d13e67f7281d38a3650cc",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2026019025900_x.cor": {
+      "sha256": "bf1b3903b4fc265c2a02b9c86a1e2fec3d72e8732bb31774c8663d640d434be4",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Trial point is not in a concave peak"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2026019032400_c.cor": {
+      "sha256": "066571134934edeec579830a6d212521c249a24d49d7a6462afaf2da4fd8018a",
+      "--imaging": {
+        "output_sha256": "8e798bfac7c0638dd91176780675a7348c707ba49f688121c35a2edad08581fc"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2026019032400_x.cor": {
+      "sha256": "f0ad72d455002f9ac7d58cbe41f63edcd6e10730a09d2dc175259ae48aa385d0",
+      "--imaging": {
+        "output_sha256": "7965e6c2186daee95bca486dc75c0466fd79b564bf460494d014e500b73c5fb3"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2026104160000_x.cor": {
+      "sha256": "8d5938cc83cdcde05d389db9b57cba2c00eba73b53015fcb8517bcba72faf0c6",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Point outside the tangent hemisphere"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2026114083000_1.cor": {
+      "sha256": "fa0759a5356743cf64d02a2da4b914974351a1ce1ff1d44e680afda942fd12a9",
+      "--imaging": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Need at least four populated time blocks. Reduce --point-blocks or lag, or increase the time span."
+      }
+    },
+    "YAMAGU32_YAMAGU34_2026155123000_c.cor": {
+      "sha256": "00a3d6c84cf15f8eae10541a5cdafc219520f268622afb390eb306591117f9b8",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2026159003830_c.cor": {
+      "sha256": "6b6cbdfe11edee2e38233d119d43d22239ca97a3c5fd74755da7fe67ba1eeee0",
+      "--imaging": {
+        "rejected": "Error: Trial point is not in a concave peak"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2026268121900_x.cor": {
+      "sha256": "bc41c81310a219c7db516f45a41b5dbaceafa0dd82c5f808da64440841c21c49",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      }
+    },
+    "YAMAGU32_YAMAGU34_2026270073600_c.cor": {
+      "sha256": "b095bb39fc2e778d79ba14067c5ed962bdbcfdcb73c88d002a462826c52f04a6",
+      "--imaging": {
+        "rejected": "Error: Trial point is not in a concave peak"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      }
+    },
+    "YAMAGU34_HITACH32_2023262084600_x.cor": {
+      "sha256": "92d0546eb4d08b396b56824fec3081ee13fd0f73ce8fc0a5a166ef7f63436d4d",
+      "--imaging": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Trial point is not in a concave peak"
+      }
+    },
+    "YAMAGU34_HITACH32_2023262102100_all.cor": {
+      "sha256": "a47a906710e4a276ffba7ee095bbe6f2ff85e17e988832b564d18bcb0419945c",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Trial point is not in a concave peak"
+      }
+    },
+    "YAMAGU34_HITACH32_2023262102100_x.cor": {
+      "sha256": "a47a906710e4a276ffba7ee095bbe6f2ff85e17e988832b564d18bcb0419945c",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Trial point is not in a concave peak"
+      }
+    },
+    "YAMAGU34_HITACH32_2023262102100_x_mkcor.cor": {
+      "sha256": "efe9d6c4b52ca4033794b167abad253fce7ec0ff6c22df8518035ec48870daef",
+      "--imaging": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      },
+      "--frmap lag:2": {
+        "output_sha256": "67ff328c0e9af68c268667685388eee9c27777153e83de3e652e17c5f96732eb"
+      }
+    },
+    "YAMAGU34_HITACH32_2026029080000_c.cor": {
+      "sha256": "b4ead2c139e04675d08bc455ff05b19a67df3f71688ff1425f9252892ecb6bee",
+      "--imaging": {
+        "rejected": "Error: Trial point is not in a concave peak"
+      },
+      "--frmap lag:2": {
+        "output_sha256": "20b292970c01708a49fd3107b353b8692a1e68877b309009e8c565feeace8629"
+      }
+    },
+    "YAMAGU34_HITACH32_2026029081530T2026029154530_cormerge.cor": {
+      "sha256": "5bad6ef11d0143a16a1dfe4271c3cd248c2da110b75e1302f5d56d489ccba823",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      }
+    },
+    "YAMAGU34_HITACH32_2026029081830T2026029154830_cormerge.cor": {
+      "sha256": "1365b10e139bbe2243ff8e1c43d341288fbe45c028613e6e1c5c4f7020908cc9",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "output_sha256": "6d00e58ff7469a0749b411db8f5607ffa30122e795cc330af6d86a4ec41219cd"
+      }
+    },
+    "YAMAGU34_HITACH32_2026029081830_c.cor": {
+      "sha256": "090b140dbf799f6716dddfcea4b4d5e209bb7cf881784ab03056ace1c667d45a",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Insufficient independent east/north coverage (condition > 1000)"
+      }
+    },
+    "YAMAGU34_HITACH32_2026029082100T2026029152100_c_cormerge.cor": {
+      "sha256": "5cf24ee9c87aa502eb2d2af3a03969fea6b0cb75fa175c1f65ce438383361e3b",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      }
+    },
+    "YAMAGU34_HITACH32_2026029082100T2026029152100_cormerge.cor": {
+      "sha256": "5cf24ee9c87aa502eb2d2af3a03969fea6b0cb75fa175c1f65ce438383361e3b",
+      "--imaging": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      }
+    },
+    "YAMAGU34_HITACH32_2026029082100T2026029152100_cormerge_mkcor.cor": {
+      "sha256": "25ec7405dc4173dc062e66e837e03508ca7cba75bf9d842eb96045a2edfbb62a",
+      "--imaging": {
+        "rejected": "Error: Trial point is not in a concave peak"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: Non-positive coherent signal at the trial position"
+      }
+    },
+    "YAMAGU34_YAMAGU34_2023262084600_x.cor": {
+      "sha256": "6a58f818a9c3f51616ed8ca3432821dfae9dbb6134285b0d892360f251a07d37",
+      "--imaging": {
+        "rejected": "Error: An autocorrelation cannot constrain a sky position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: An autocorrelation cannot constrain a sky position"
+      }
+    },
+    "YAMAGU34_YAMAGU34_2023262102100_x.cor": {
+      "sha256": "5052a7e557015db2919b69da41abe1a0358dd0d059b07e97ee1547ada3a07c65",
+      "--imaging": {
+        "rejected": "Error: An autocorrelation cannot constrain a sky position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: An autocorrelation cannot constrain a sky position"
+      }
+    },
+    "YAMAGU34_YAMAGU34_2025309150600T2025310003600_x_cormerge.cor": {
+      "sha256": "50e89a35c81cb5c614e2774287ea7d1bafd2fcec67479cb1df2fa9d99231dc3f",
+      "--imaging": {
+        "rejected": "Error: An autocorrelation cannot constrain a sky position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: An autocorrelation cannot constrain a sky position"
+      }
+    },
+    "YAMAGU34_YAMAGU34_2026155123000_c.cor": {
+      "sha256": "f9e65aed2f240605898256b59700731c5f12e65f9ab928d28793d57305653b58",
+      "--imaging": {
+        "rejected": "Error: An autocorrelation cannot constrain a sky position"
+      },
+      "--frmap lag:2": {
+        "rejected": "Error: An autocorrelation cannot constrain a sky position"
+      }
+    }
+  }
+}

@@ -1761,6 +1761,7 @@ impl TableApp {
         if self.plot.mode != PlotMode::Series {
             return Err("Least-squares fitting is available for the time/scatter plot.".into());
         }
+        let x_at = plots::x_values_for_scale(&self.table, &self.plot);
         let points: Vec<_> = self
             .table
             .plotted_rows(&self.view)
@@ -1772,7 +1773,7 @@ impl TableApp {
                     .is_none_or(|source| self.table.source(row) == source)
             })
             .filter_map(|row| {
-                let x = plots::x_value_for_scale(&self.table, row, &self.plot)?;
+                let x = x_at(row)?;
                 if minimum.is_some_and(|value| x < value)
                     || maximum.is_some_and(|value| x > value)
                 {

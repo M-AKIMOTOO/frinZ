@@ -2,6 +2,7 @@
 #![allow(clippy::too_many_arguments)]
 // Builds fringe-rate map constraints from baseline/fringe-rate measurements
 // and estimates sky-position intersections.
+use crate::plot_bitmap::PlotBitmap;
 use std::error::Error;
 use std::fs;
 use std::fs::File;
@@ -19,9 +20,9 @@ use crate::fft::{
     apply_phase_correction_in_place_at_times, process_fft, process_ifft_with_delay_padding,
 };
 use crate::header::{available_cor_sectors, parse_header, CorHeader};
-use crate::input_support::open_input_data;
+use crate::input_support::open_sky_data;
 use crate::npy_output::{npz_sidecar_path, NamedNpz, NpyMeta};
-use crate::plot::{plot_cross_section, plot_sky_map, plot_uv_coverage};
+use crate::plot::{plot_cross_section, plot_sky_map_candidate, plot_uv_coverage};
 use crate::read::{read_sector_metadata, read_visibility_data, sector_epochs};
 use crate::rfi::parse_rfi_ranges;
 use crate::utils::{greenwich_sidereal_angle, rate_cal, seconds_between, UvwProjection};
@@ -235,6 +236,29 @@ fn find_map_peak(map: &Array2<f32>) -> (f32, (usize, usize)) {
     (max_value, max_index)
 }
 
+// A contrast diagnostic, not a thermal S/N or false-alarm probability.
+// Use linear-time selection and reuse the scratch space for MAD.
+fn peak_contrast(map: &Array2<f32>, (y, x): (usize, usize)) -> f64 {
+    if y == 0 || x == 0 || y + 1 >= map.nrows() || x + 1 >= map.ncols() {
+        return 0.;
+    }
+    let peak = map[[y, x]];
+    if peak <= 0. || !peak.is_finite() {
+        return 0.;
+    }
+    let mut values: Vec<_> = map.iter().copied().filter(|x| x.is_finite()).collect();
+    let k = values.len() / 2;
+    let median = *values.select_nth_unstable_by(k, f32::total_cmp).1;
+    for v in &mut values {
+        *v = (*v - median).abs();
+    }
+    let mad = *values.select_nth_unstable_by(k, f32::total_cmp).1;
+    if mad <= 0. {
+        return 0.;
+    }
+    f64::from(peak - median) / (1.4826 * f64::from(mad))
+}
+
 fn refine_map_peak(map: &Array2<f32>, row: usize, col: usize) -> (f64, f64) {
     let (height, width) = map.dim();
     let dx = if col > 0 && col + 1 < width {
@@ -250,16 +274,16 @@ fn refine_map_peak(map: &Array2<f32>, row: usize, col: usize) -> (f64, f64) {
     (col as f64 + dx, row as f64 + dy)
 }
 
-struct MapSampling {
-    file_epoch: DateTime<Utc>,
-    first_sector: usize,
-    cadence_s: f32,
-    epochs: Vec<DateTime<Utc>>,
-    runs: Vec<Range<usize>>,
+pub(crate) struct MapSampling {
+    pub(crate) file_epoch: DateTime<Utc>,
+    pub(crate) first_sector: usize,
+    pub(crate) cadence_s: f32,
+    pub(crate) epochs: Vec<DateTime<Utc>>,
+    pub(crate) runs: Vec<Range<usize>>,
 }
 
 impl MapSampling {
-    fn read(
+    pub(crate) fn read(
         bytes: &[u8],
         header: &CorHeader,
         args: &Args,
@@ -282,7 +306,7 @@ impl MapSampling {
             })
         }
         .min(remaining);
-        let count = if args.loop_ == 1 {
+        let count = if args.loop_ == 1 && args.measure_point.is_empty() {
             remaining
         } else {
             remaining.min(length.saturating_mul(args.loop_ as usize))
@@ -327,7 +351,7 @@ impl MapSampling {
         })
     }
 
-    fn read_visibility(
+    pub(crate) fn read_visibility(
         &self,
         cursor: &mut Cursor<&[u8]>,
         header: &CorHeader,
@@ -372,13 +396,17 @@ impl MapSampling {
     }
 
     fn midpoint(&self, run: &Range<usize>) -> DateTime<Utc> {
-        let first = self.epochs[run.start];
-        let last = self.epochs[run.end - 1];
+        let first = self.exposure_centre(run.start);
+        let last = self.exposure_centre(run.end - 1);
         first + (last - first) / 2
+    }
+
+    fn exposure_centre(&self, row: usize) -> DateTime<Utc> {
+        self.epochs[row] + Duration::nanoseconds((f64::from(self.cadence_s) * 5e8).round() as i64)
     }
 }
 
-fn project_baseline(header: &CorHeader) -> UvwProjection {
+pub(crate) fn project_baseline(header: &CorHeader) -> UvwProjection {
     UvwProjection::new(
         header.station1_position,
         header.station2_position,
@@ -439,10 +467,18 @@ pub fn run_fringe_rate_map_analysis(
     let parent_dir = input_path.parent().unwrap_or_else(|| Path::new(""));
     let frinz_dir = parent_dir.join("frinZ").join("frmap");
     fs::create_dir_all(&frinz_dir)?;
-    let file_stem = input_path.file_stem().unwrap().to_str().unwrap();
+    let file_stem = input_path
+        .file_stem()
+        .ok_or("Missing .cor filename")?
+        .to_string_lossy();
+    let correction = if args.contamination_subtract.is_some() {
+        "_contamisubt"
+    } else {
+        ""
+    };
 
     // --- Read .cor File ---
-    let buffer = open_input_data(input_path)?;
+    let buffer = open_sky_data(input_path, args)?;
     let mut cursor = Cursor::new(buffer.as_slice());
 
     // --- Parse Header ---
@@ -465,7 +501,8 @@ pub fn run_fringe_rate_map_analysis(
     let mut max_b = 0.0_f64;
     let mut all_uv_data = Vec::new();
     for range in &sampling.runs {
-        for &epoch in &sampling.epochs[range.clone()] {
+        for row in range.clone() {
+            let epoch = sampling.exposure_centre(row);
             let (u, v, _, _, _) = projection.project(greenwich_sidereal_angle(epoch));
             let projected = u.hypot(v);
             if projected > 0.0 && projected.is_finite() {
@@ -544,8 +581,9 @@ pub fn run_fringe_rate_map_analysis(
         let rate_range = Array::from_vec(rate_cal(nrate as f32, effective_integ_time));
         let (u, v, _, du_dt, dv_dt) =
             projection.project(greenwich_sidereal_angle(sampling.midpoint(run)));
-        let (phase_u, phase_v, _, _, _) =
-            projection.project(greenwich_sidereal_angle(sampling.epochs[run.start]));
+        let (phase_u, phase_v, _, _, _) = projection.project(greenwich_sidereal_angle(
+            sampling.exposure_centre(run.start),
+        ));
 
         accumulate_sky_map(
             &delay_rate,
@@ -582,24 +620,32 @@ pub fn run_fringe_rate_map_analysis(
 
     let (max_val, (max_y, max_x)) = find_map_peak(&total_map);
     let (_beam_max, (beam_max_y, beam_max_x)) = find_map_peak(&total_beam_map);
+    let contrast = peak_contrast(&total_map, (max_y, max_x));
+    let candidate = contrast >= config.snr_threshold;
+    println!("Map peak contrast = {contrast:.3} (median/MAD diagnostic only)");
 
-    let map_filename = frinz_dir.join(format!("{}_frmap.png", file_stem));
-    plot_sky_map(&map_filename, &total_map, cell_size_rad, max_x, max_y)?;
-    println!("Fringe rate map saved to: {:?}", map_filename);
-
-    let _ = fs::remove_file(frinz_dir.join(format!("{}_frmap.bin", file_stem)));
-
-    let beam_map_filename = frinz_dir.join(format!("{}_beam.png", file_stem));
-    plot_sky_map(
-        &beam_map_filename,
-        &total_beam_map,
-        cell_size_rad,
-        beam_max_x,
-        beam_max_y,
+    let map_filename = frinz_dir.join(format!("{file_stem}_frmap{correction}.png"));
+    let beam_map_filename = frinz_dir.join(format!("{file_stem}_beam{correction}.png"));
+    crate::plot::render_batch(
+        &[
+            (
+                &map_filename,
+                &total_map,
+                candidate.then_some((max_x, max_y)),
+            ),
+            (
+                &beam_map_filename,
+                &total_beam_map,
+                Some((beam_max_x, beam_max_y)),
+            ),
+        ],
+        |&(path, map, peak)| plot_sky_map_candidate(path, map, cell_size_rad, peak),
     )?;
+    println!("Fringe rate map saved to: {:?}", map_filename);
+    let _ = fs::remove_file(frinz_dir.join(format!("{file_stem}_frmap{correction}.bin")));
     println!("Beam map saved to: {:?}", beam_map_filename);
 
-    let uv_coverage_filename = frinz_dir.join(format!("{}_uv.png", file_stem));
+    let uv_coverage_filename = frinz_dir.join(format!("{file_stem}_uv{correction}.png"));
     let uv_m: Vec<_> = all_uv_data
         .iter()
         .map(|&(u, v)| (u as f32, v as f32))
@@ -607,16 +653,16 @@ pub fn run_fringe_rate_map_analysis(
     plot_uv_coverage(&uv_coverage_filename, &uv_m)?;
     println!("UV coverage plot saved to: {:?}", uv_coverage_filename);
 
-    let _ = fs::remove_file(frinz_dir.join(format!("{}_uv.bin", file_stem)));
+    let _ = fs::remove_file(frinz_dir.join(format!("{file_stem}_uv{correction}.bin")));
 
     let horizontal_profile = total_map.row(max_y);
     let vertical_profile = total_map.column(max_x);
     let (height, width) = total_map.dim();
     let ra_offsets: Vec<f64> = (0..width)
-        .map(|i| ((i as f64) - (width as f64 / 2.0)) * cell_size_rad * rad_to_arcsec * 1_000.0)
+        .map(|i| ((i as f64) - (width / 2) as f64) * cell_size_rad * rad_to_arcsec * 1_000.0)
         .collect();
     let dec_offsets: Vec<f64> = (0..height)
-        .map(|i| ((height as f64 / 2.0) - i as f64) * cell_size_rad * rad_to_arcsec * 1_000.0)
+        .map(|i| ((height / 2) as f64 - i as f64) * cell_size_rad * rad_to_arcsec * 1_000.0)
         .collect();
 
     let mut frmap_npz = if args.npz {
@@ -627,6 +673,8 @@ pub fn run_fringe_rate_map_analysis(
         ));
         npz.add_f64_1d("ra_offset_mas", &ra_offsets);
         npz.add_f64_1d("dec_offset_mas", &dec_offsets);
+        npz.add_f64_1d("peak_contrast", &[contrast]);
+        npz.add_f64_1d("peak_accepted", &[if candidate { 1. } else { 0. }]);
         npz.add_complex64_2d(
             "frmap",
             (height, width),
@@ -653,6 +701,20 @@ pub fn run_fringe_rate_map_analysis(
     } else {
         None
     };
+    let cross_section_filename = frinz_dir.join(format!("{file_stem}_frmap_peak{correction}.png"));
+    if !candidate {
+        if let Some(npz) = frmap_npz {
+            npz.write(&npz_sidecar_path(&map_filename, "frmap"))?;
+        }
+        if cross_section_filename.exists() {
+            fs::remove_file(&cross_section_filename)?;
+        }
+        println!(
+            "No interior peak with measurable contrast above {:.2}. No position reported.",
+            config.snr_threshold
+        );
+        return Ok(());
+    }
     let horizontal_data: Vec<(f64, f32)> = ra_offsets
         .iter()
         .zip(horizontal_profile.iter())
@@ -671,7 +733,6 @@ pub fn run_fringe_rate_map_analysis(
     let l_mas = l_rad * rad_to_arcsec * 1_000.0;
     let m_mas = m_rad * rad_to_arcsec * 1_000.0;
 
-    let cross_section_filename = frinz_dir.join(format!("{}_frmap_peak.png", file_stem));
     plot_cross_section(
         cross_section_filename.to_str().unwrap(),
         &horizontal_data,
@@ -700,9 +761,9 @@ pub fn run_fringe_rate_map_analysis(
     }
     println!("Cross-section plot saved to: {:?}", cross_section_filename);
 
-    println!("Estimated source position (relative to phase center, sub-pixel fit):");
-    println!("  Delta RA: {:.3} mas", l_mas);
-    println!("  Delta Dec: {:.3} mas", m_mas);
+    println!("Diagnostic map peak relative to phase centre (sub-pixel interpolation):");
+    println!("  l (east): {:.3} mas", l_mas);
+    println!("  m (north): {:.3} mas", m_mas);
 
     Ok(())
 }
@@ -725,9 +786,17 @@ fn run_frmap_maser(
     let parent_dir = input_path.parent().unwrap_or_else(|| Path::new(""));
     let frinz_dir = parent_dir.join("frinZ").join("frmap");
     fs::create_dir_all(&frinz_dir)?;
-    let file_stem = input_path.file_stem().unwrap().to_str().unwrap();
+    let file_stem = input_path
+        .file_stem()
+        .ok_or("Missing .cor filename")?
+        .to_string_lossy();
+    let correction = if args.contamination_subtract.is_some() {
+        "_contamisubt"
+    } else {
+        ""
+    };
 
-    let buffer = open_input_data(input_path)?;
+    let buffer = open_sky_data(input_path, args)?;
     let mut cursor = Cursor::new(buffer.as_slice());
 
     let header = parse_header(&mut cursor)?;
@@ -972,7 +1041,7 @@ fn run_frmap_maser(
     };
     let mut half_range_rad = (base_range_arcsec * 0.5) * arcsec_to_rad;
 
-    let lines_csv = frinz_dir.join(format!("{}_frmap_lines.csv", file_stem));
+    let lines_csv = frinz_dir.join(format!("{file_stem}_frmap_lines{correction}.csv"));
     write_line_summary_csv(&lines_csv, &lines)?;
     println!("Line summary saved to {:?}", lines_csv);
 
@@ -1019,7 +1088,8 @@ fn run_frmap_maser(
     intersections.retain(|pt| pt.l.abs() <= half_range_rad && pt.m.abs() <= half_range_rad);
 
     if !intersections.is_empty() {
-        let intersections_csv = frinz_dir.join(format!("{}_frmap_intersections.csv", file_stem));
+        let intersections_csv =
+            frinz_dir.join(format!("{file_stem}_frmap_intersections{correction}.csv"));
         write_intersection_csv(&intersections_csv, &intersections)?;
         println!("Intersections saved to {:?}", intersections_csv);
     }
@@ -1056,7 +1126,7 @@ fn run_frmap_maser(
         }
     }
 
-    let plot_path = frinz_dir.join(format!("{}_frmap_maser.png", file_stem));
+    let plot_path = frinz_dir.join(format!("{file_stem}_frmap_maser{correction}.png"));
     plot_fringe_rate_lines(
         &plot_path,
         &lines,
@@ -1097,11 +1167,11 @@ fn run_frmap_maser(
     }
     println!("Fringe-rate line plot saved to {:?}", plot_path);
 
-    let uv_coverage_filename = frinz_dir.join(format!("{}_uv.png", file_stem));
+    let uv_coverage_filename = frinz_dir.join(format!("{file_stem}_uv{correction}.png"));
     plot_uv_coverage(&uv_coverage_filename, &all_uv_data)?;
     println!("UV coverage plot saved to {:?}", uv_coverage_filename);
 
-    let _ = fs::remove_file(frinz_dir.join(format!("{}_uv.bin", file_stem)));
+    let _ = fs::remove_file(frinz_dir.join(format!("{file_stem}_uv{correction}.bin")));
 
     Ok(())
 }
@@ -1170,7 +1240,7 @@ fn plot_fringe_rate_lines(
     map_range_arcsec: f64,
 ) -> Result<(), Box<dyn Error>> {
     let backend_size = (1024, 1024);
-    let root = BitMapBackend::new(output_path, backend_size).into_drawing_area();
+    let root = PlotBitmap::new(output_path, backend_size).into_drawing_area();
     root.fill(&WHITE)?;
 
     let half_arcsec = map_range_arcsec * 0.5;
@@ -1543,7 +1613,7 @@ impl FrMapConfig {
                     let parsed = val
                         .parse::<f64>()
                         .map_err(|_| format!("Failed to parse SNR threshold value '{}'", val))?;
-                    if parsed <= 0.0 {
+                    if !parsed.is_finite() || parsed <= 0.0 {
                         return Err("SNR threshold must be greater than 0".into());
                     }
                     config.snr_threshold = parsed;
@@ -1557,7 +1627,7 @@ impl FrMapConfig {
                         let parsed = val
                             .parse::<f64>()
                             .map_err(|_| format!("Failed to parse range value '{}'", val))?;
-                        if parsed <= 0.0 {
+                        if !parsed.is_finite() || parsed <= 0.0 {
                             return Err("Range must be greater than 0 arcsec".into());
                         }
                         config.range_spec = RangeSpec::Value(parsed);
@@ -1613,6 +1683,19 @@ impl FrMapConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_or_edge_peaks_have_no_measurable_contrast() {
+        let mut map = Array2::<f32>::ones((9, 9));
+        assert_eq!(peak_contrast(&map, (4, 4)), 0.);
+        for ((y, x), v) in map.indexed_iter_mut() {
+            *v = (y + x) as f32;
+        }
+        assert_eq!(peak_contrast(&map, (8, 8)), 0.);
+        map[[4, 4]] = 100.;
+        assert!(peak_contrast(&map, (4, 4)) > 5.);
+        assert!(FrMapConfig::from_tokens(&["snr:NaN".into()]).is_err());
+    }
 
     #[test]
     fn map_peak_refinement_recovers_fractional_pixel() {

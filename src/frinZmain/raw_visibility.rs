@@ -107,8 +107,12 @@ pub fn run_raw_visibility_plot(args: &Args) -> Result<(), Box<dyn Error>> {
     }
 
     // Use a default sigma of 0.0 for blurring, as in the original frinZrawvis.
-    plot::plot_spectrum_amplitude_heatmap(&amp_heatmap_filepath, &all_spectra, 0.0)?;
-    plot::plot_spectrum_phase_heatmap(&phase_heatmap_filepath, &all_spectra, 0.0)?;
+    plot::plot_spectrum_pair(
+        &amp_heatmap_filepath,
+        &phase_heatmap_filepath,
+        &all_spectra,
+        &[],
+    )?;
     let rows = all_spectra.len();
     let cols = all_spectra.first().map_or(0, Vec::len);
 
@@ -161,15 +165,11 @@ pub fn run_raw_visibility_plot(args: &Args) -> Result<(), Box<dyn Error>> {
             "{}_rawvis_corrected_delay_rate_heatmap_phase.png",
             base_filename
         ));
-        plot::plot_spectrum_amplitude_heatmap(
+        plot::plot_spectrum_pair(
             &corrected_amp_heatmap_filepath,
-            &corrected_spectra,
-            0.0,
-        )?;
-        plot::plot_spectrum_phase_heatmap(
             &corrected_phase_heatmap_filepath,
             &corrected_spectra,
-            0.0,
+            &[],
         )?;
         println!(
             "Corrected raw visibility amplitude plot: {:?}",

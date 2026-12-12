@@ -2,6 +2,7 @@
 """Inspect and quickly plot a compressed frinZ .npz file."""
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -102,7 +103,10 @@ def main():
                 extent = [axis1[0], axis1[-1], axis0[-1], axis0[0]]
         return image_values, extent, xlabel, ylabel
 
-    is_real = np.all(imag == 0)
+    is_real = not np.any(imag)
+    if not is_real or args.output:
+        amplitude = np.abs(data)
+        phase_deg = np.angle(data, deg=True)
     if data.ndim == 1 and is_real:
         x = axis0 if axis0.size == data.size else np.arange(data.size)
         xlabel = f"{axis0_name} [{axis0_unit}]" if axis0_unit else axis0_name
@@ -115,10 +119,10 @@ def main():
         x = axis0 if axis0.size == data.size else np.arange(data.size)
         xlabel = f"{axis0_name} [{axis0_unit}]" if axis0_unit else axis0_name
         fig, (ax_amp, ax_phase) = plt.subplots(2, 1, sharex=True)
-        ax_amp.plot(x, np.abs(data))
+        ax_amp.plot(x, amplitude)
         ax_amp.set_ylabel("Amplitude")
         ax_amp.grid(True)
-        ax_phase.plot(x, np.angle(data, deg=True))
+        ax_phase.plot(x, phase_deg)
         ax_phase.set_ylabel("Phase [deg]")
         ax_phase.set_ylim(-180, 180)
         ax_phase.set_yticks(np.arange(-180, 181, 60))
@@ -132,8 +136,8 @@ def main():
         ax.set_ylabel(ylabel)
         fig.colorbar(image, ax=ax)
     else:
-        amp_data, extent, xlabel, ylabel = image_geometry(np.abs(data))
-        phase_data, phase_extent, _, _ = image_geometry(np.angle(data, deg=True))
+        amp_data, extent, xlabel, ylabel = image_geometry(amplitude)
+        phase_data, phase_extent, _, _ = image_geometry(phase_deg)
         fig, (ax_amp, ax_phase) = plt.subplots(1, 2)
         amp = ax_amp.imshow(amp_data, aspect="auto", extent=extent)
         phase = ax_phase.imshow(
@@ -154,8 +158,6 @@ def main():
         output_stem = args.npz.with_suffix("")
         tsv_path = output_stem.with_suffix(".tsv")
         figure_path = output_stem.with_suffix(f".{args.ext.lstrip(chr(46))}")
-        amplitude = np.abs(data)
-        phase_deg = np.angle(data, deg=True)
         with tsv_path.open("w", encoding="utf-8") as stream:
             if data.ndim == 1:
                 stream.write(f"{axis0_name}\treal\timag\tamplitude\tphase_deg\n")
@@ -167,7 +169,9 @@ def main():
                     for column, x in enumerate(axis1):
                         value = data[row, column]
                         stream.write(f"{y:.12g}\t{x:.12g}\t{value.real:.12g}\t{value.imag:.12g}\t{amplitude[row, column]:.12g}\t{phase_deg[row, column]:.12g}\n")
-        fig.savefig(figure_path, bbox_inches="tight", pad_inches=0.02)
+        fast = figure_path.suffix.lower() == ".png" and os.getenv("FRINZ_PNG_MODE") != "legacy"
+        options = {"pil_kwargs": {"compress_level": 1}} if fast else {}
+        fig.savefig(figure_path, bbox_inches="tight", pad_inches=0.02, **options)
         print(f"TSV saved to: {tsv_path}")
         print(f"Figure saved to: {figure_path}")
     if not args.nofig:

@@ -2,6 +2,7 @@
 //!
 //! Keep the RF gap out of the noise weights. A rate is defined at reference_hz
 //! and scales with each channel's actual RF; no target IF-phase fit is performed.
+use crate::plot_bitmap::PlotBitmap;
 use crate::{
     args::Args,
     fft::cached_fft_plan,
@@ -504,18 +505,21 @@ fn line_plot(
     y_label: &str,
     series: &[(String, Vec<(f64, f64)>)],
 ) -> Result<()> {
-    let points: Vec<_> = series
-        .iter()
-        .flat_map(|(_, p)| p.iter())
-        .filter(|p| p.0.is_finite() && p.1.is_finite())
-        .collect();
-    if points.is_empty() {
+    let mut xmin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    for &(x, y) in series.iter().flat_map(|(_, points)| points) {
+        if x.is_finite() && y.is_finite() {
+            xmin = xmin.min(x);
+            xmax = xmax.max(x);
+            ymin = ymin.min(y);
+            ymax = ymax.max(y);
+        }
+    }
+    if !xmin.is_finite() {
         return Ok(());
     }
-    let mut xmin = points.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
-    let mut xmax = points.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
-    let mut ymin = points.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
-    let mut ymax = points.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
     if xmin == xmax {
         xmin -= 0.5;
         xmax += 0.5;
@@ -523,7 +527,7 @@ fn line_plot(
     let pad = ((ymax - ymin) * 0.08).max(ymax.abs() * 0.01).max(1e-12);
     ymin -= pad;
     ymax += pad;
-    let root = BitMapBackend::new(path, (1500, 650)).into_drawing_area();
+    let root = PlotBitmap::new(path, (1500, 650)).into_drawing_area();
     root.fill(&WHITE)?;
     let mut chart = ChartBuilder::on(&root)
         .caption(title, ("sans-serif", 28))

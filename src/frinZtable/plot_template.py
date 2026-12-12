@@ -16,6 +16,7 @@ import csv
 import io
 import json
 import math
+import os
 from pathlib import Path
 import statistics
 
@@ -159,7 +160,6 @@ def main():
                 edges = [low + i * width for i in range(bins + 1)]
                 edges[-1] = high
     for source_index, (source, group) in enumerate(groups.items()):
-        marker_index = settings["sources"].index(source) if source in settings["sources"] else source_index
         if mode == "series":
             points = [(numeric(r["X"]), transform(numeric(r["Y"]), log), numeric(r["Y"]), numeric(r["Noise"])) for r in group]
             points = sorted((p for p in points if p[0] is not None and p[1] is not None), key=lambda p: p[0])
@@ -175,12 +175,15 @@ def main():
                              marker="o" if show_markers else None, markerfacecolor="none",
                              linestyle=line_style)
             if points and error_bars and settings["noise_bars"]:
+                bars = []
                 for x, y, raw, noise in points:
                     if noise is None or noise < 0:
                         continue
                     low, high = transform(raw - noise, log), transform(raw + noise, log)
                     if low is not None and high is not None:
-                        ax.vlines(x, low, high, color=series_color, alpha=0.65)
+                        bars.append((x, low, high))
+                if bars:
+                    ax.vlines(*zip(*bars), color=series_color, alpha=0.65)
         elif mode == "histogram":
             values = [transform(numeric(r["Y"]), log) for r in group]
             values = [v for v in values if v is not None]
@@ -252,12 +255,14 @@ def main():
         outputs = [output, output_with_suffix(output, "hour")]
     else:
         outputs = [output]
-    fig.savefig(outputs[0], dpi=args.dpi)
+    fast = output.suffix.lower() == ".png" and os.getenv("FRINZ_PNG_MODE") != "legacy"
+    options = {"pil_kwargs": {"compress_level": 1}} if fast else {}
+    fig.savefig(outputs[0], dpi=args.dpi, **options)
     print(f"Saved {outputs[0]} ({FIGSIZE[0]} × {FIGSIZE[1]} inches, {args.dpi} dpi)")
     if len(outputs) == 2:
         convert_axis_to_hours(ax, ax2, settings)
         ax.set_xlabel(settings["hour_label"])
-        fig.savefig(outputs[1], dpi=args.dpi)
+        fig.savefig(outputs[1], dpi=args.dpi, **options)
         print(f"Saved {outputs[1]} ({FIGSIZE[0]} × {FIGSIZE[1]} inches, {args.dpi} dpi)")
     plt.close(fig)
 

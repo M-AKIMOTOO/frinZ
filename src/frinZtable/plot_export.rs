@@ -4,11 +4,12 @@ use super::{
     plots::{
         PlotMode, PlotOptions, SeriesStyle, XAxisScale, first_mjd_reference, mjd_date_label,
         secondary_column, time_column_is_seconds, uses_mjd_x, x_label_for_options,
-        x_value_for_scale,
+        x_values_for_scale,
     },
     stats::{Statistics, histogram},
 };
 use anyhow::{Context, Result, ensure};
+use frinZ::plot_bitmap::PlotBitmap;
 use plotters::prelude::*;
 use serde::Serialize;
 use std::{
@@ -189,6 +190,7 @@ pub fn export_with_fit(
     let column = &table.columns[options.y];
     let secondary_column = secondary_column(options);
     let noise_column = table.column("Noise-level");
+    let x_at = x_values_for_scale(table, options);
     let data: Vec<_> = rows
         .iter()
         .map(|&row| {
@@ -196,7 +198,7 @@ pub fn export_with_fit(
             Datum {
                 row: row + 1,
                 source: source.into(),
-                x: x_value_for_scale(table, row, options),
+                x: x_at(row),
                 y: (options.mode != PlotMode::Series
                     || options
                         .y_source
@@ -295,15 +297,18 @@ pub fn export_with_fit(
     fs::write(&staged[1], python_script)?;
     match format {
         ExportFormat::Png => {
-            render(&staged[0], &settings, &layers)?;
             if settings.time_axis {
                 let hour_settings = hour_settings(&settings);
                 let hour_layers = layers_in_hours(&layers, &settings);
-                render(
-                    staged.get(2).context("Hour-axis PNG path is missing")?,
-                    &hour_settings,
-                    &hour_layers,
-                )?;
+                let hour_path = staged.get(2).context("Hour-axis PNG path is missing")?;
+                let (main, hour) = rayon::join(
+                    || render(&staged[0], &settings, &layers),
+                    || render(hour_path, &hour_settings, &hour_layers),
+                );
+                main?;
+                hour?;
+            } else {
+                render(&staged[0], &settings, &layers)?;
             }
         }
         ExportFormat::Pdf | ExportFormat::Eps => {
@@ -428,11 +433,15 @@ fn layers(data: &[Datum], settings: &Settings) -> Vec<Layer> {
     for value in data {
         grouped.entry(&value.source).or_default().push(value);
     }
-    let all_values: Vec<_> = data
-        .iter()
-        .filter_map(|p| p.y.and_then(|y| transform(y, settings.log_y)))
-        .collect();
-    let bins = histogram(&all_values, settings.bins);
+    let bins = if settings.mode == PlotMode::Histogram {
+        let all_values: Vec<_> = data
+            .iter()
+            .filter_map(|p| p.y.and_then(|y| transform(y, settings.log_y)))
+            .collect();
+        histogram(&all_values, settings.bins)
+    } else {
+        Vec::new()
+    };
     grouped
         .into_iter()
         .enumerate()
@@ -513,9 +522,11 @@ fn layers(data: &[Datum], settings: &Settings) -> Vec<Layer> {
 }
 
 fn range(values: impl Iterator<Item = f64>, zero: bool) -> std::ops::Range<f64> {
-    let values: Vec<_> = values.filter(|v| v.is_finite()).collect();
-    let mut min = values.iter().copied().fold(f64::INFINITY, f64::min);
-    let mut max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let (mut min, mut max) = values
+        .filter(|v| v.is_finite())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+            (lo.min(v), hi.max(v))
+        });
     if !min.is_finite() {
         min = 0.0;
         max = 1.0;
@@ -562,7 +573,7 @@ fn legend_marker<DB: DrawingBackend>(
 }
 
 fn render(path: &Path, settings: &Settings, layers: &[Layer]) -> Result<()> {
-    let root = BitMapBackend::new(path, IMAGE_SIZE).into_drawing_area();
+    let root = PlotBitmap::new(path, IMAGE_SIZE).into_drawing_area();
     root.fill(&BLACK)?;
     let x_range = range(
         layers.iter().flat_map(|l| {
@@ -662,14 +673,10 @@ fn render(path: &Path, settings: &Settings, layers: &[Layer]) -> Result<()> {
             .draw()?;
     }
     for layer in layers {
-        let index = settings
-            .sources
-            .iter()
-            .position(|s| s == &layer.source)
-            .unwrap_or(0);
+        let index = settings.sources.binary_search(&layer.source).unwrap_or(0);
+        let mut tops = Vec::new();
         let points = if settings.mode == PlotMode::Histogram {
-            let mut outline = Vec::new();
-            let mut tops = Vec::new();
+            let mut outline = Vec::with_capacity(2 * layer.bars.len() + 2);
             if let Some(&(x, width, _)) = layer.bars.first() {
                 outline.push((x - width / 2.0, 0.0));
             }
@@ -683,9 +690,9 @@ fn render(path: &Path, settings: &Settings, layers: &[Layer]) -> Result<()> {
                 outline.push((x + width / 2.0, 0.0));
             }
             chart.draw_series(LineSeries::new(outline, WHITE.stroke_width(2)))?;
-            tops
+            tops.as_slice()
         } else {
-            layer.points.clone()
+            layer.points.as_slice()
         };
         if !points.is_empty() {
             let series_style = if settings.mode == PlotMode::Series {
@@ -695,7 +702,10 @@ fn render(path: &Path, settings: &Settings, layers: &[Layer]) -> Result<()> {
             };
             if series_style == SeriesStyle::Linear {
                 chart
-                    .draw_series(LineSeries::new(points.clone(), WHITE.stroke_width(2)))?
+                    .draw_series(LineSeries::new(
+                        points.iter().copied(),
+                        WHITE.stroke_width(2),
+                    ))?
                     .label(&layer.source)
                     .legend(|(x, y)| {
                         PathElement::new(vec![(x, y), (x + 20, y)], WHITE.stroke_width(2))
@@ -703,7 +713,7 @@ fn render(path: &Path, settings: &Settings, layers: &[Layer]) -> Result<()> {
             } else {
                 if series_style == SeriesStyle::ScatterDotted {
                     chart.draw_series(DashedLineSeries::new(
-                        points.clone().into_iter(),
+                        points.iter().copied(),
                         1,
                         5,
                         WHITE.stroke_width(2),
@@ -759,7 +769,7 @@ fn render(path: &Path, settings: &Settings, layers: &[Layer]) -> Result<()> {
             if settings.series_style == SeriesStyle::Linear {
                 chart
                     .draw_secondary_series(LineSeries::new(
-                        layer.points2.clone(),
+                        layer.points2.iter().copied(),
                         WHITE.mix(0.7).stroke_width(2),
                     ))?
                     .label(format!("{} [Y2]", layer.source))
@@ -769,7 +779,7 @@ fn render(path: &Path, settings: &Settings, layers: &[Layer]) -> Result<()> {
             } else {
                 if settings.series_style == SeriesStyle::ScatterDotted {
                     chart.draw_secondary_series(DashedLineSeries::new(
-                        layer.points2.clone().into_iter(),
+                        layer.points2.iter().copied(),
                         1,
                         5,
                         WHITE.mix(0.7).stroke_width(2),

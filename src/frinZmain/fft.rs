@@ -448,6 +448,27 @@ pub fn process_ifft_with_delay_padding(
         .checked_mul(delay_count)
         .expect("delay IFFT dimensions overflow");
     assert!(freq_rate_array.ncols() <= padding_length);
+    // Each rate column is independent. Bound the number of workspaces even
+    // when the caller's Rayon pool has many workers.
+    let columns = freq_rate_array.ncols();
+    if columns >= 8 && columns * delay_count >= 262_144 && rayon::current_num_threads() > 1 {
+        use rayon::prelude::*;
+        let batch = columns.div_ceil(rayon::current_num_threads().min(8));
+        let mut output = vec![C32::default(); output_len];
+        output[..columns * delay_count]
+            .par_chunks_mut(batch * delay_count)
+            .enumerate()
+            .for_each(|(block, rows)| {
+                let mut local = DelayTransform::new(fft_point as usize, delay_padding);
+                for (i, row) in rows.chunks_exact_mut(delay_count).enumerate() {
+                    let column = freq_rate_array.column(block * batch + i);
+                    for (dst, value) in row.iter_mut().zip(local.delay_bins(column)) {
+                        *dst = value;
+                    }
+                }
+            });
+        return Array2::from_shape_vec((padding_length, delay_count), output).unwrap();
+    }
     let mut delay_rate_data = Vec::with_capacity(output_len);
     for column in freq_rate_array.columns() {
         delay_rate_data.extend(transform.delay_bins(column));
@@ -838,5 +859,78 @@ mod tests {
                 assert!((expected.im - actual.im).abs() < 1.0e-4);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod plane_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_matches_serial_with_partial_batch_and_extra_rows() {
+        let input = Array2::from_shape_fn((256, 259), |(i, j)| C32::new(i as f32, j as f32));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap()
+            .install(|| {
+                let result = process_ifft_with_delay_padding(&input, 512, 261, 2);
+                let mut reference = DelayTransform::new(512, 2);
+                for (i, column) in input.columns().into_iter().enumerate() {
+                    assert!(reference
+                        .delay_bins(column)
+                        .eq(result.row(i).iter().copied()));
+                }
+                assert!(result
+                    .slice(s![259.., ..])
+                    .iter()
+                    .all(|x| *x == C32::default()));
+            });
+    }
+
+    #[test]
+    #[ignore = "requires local cor/ observations"]
+    fn compare_observed_planes() {
+        use crate::read::{read_cor_file_with_options, CorReadOptions};
+        use std::time::Instant;
+        let mut count = 0;
+        let mut elapsed = [std::time::Duration::ZERO; 2];
+        for entry in std::fs::read_dir("cor").unwrap() {
+            let path = entry.unwrap().path();
+            if !path.is_file() || path.extension().is_none_or(|x| x != "cor") {
+                continue;
+            }
+            let data = read_cor_file_with_options(
+                &path,
+                &CorReadOptions {
+                    length: Some(256),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{} {e}", path.display()));
+            let n = data.header.fft_point;
+            let (input, rows) = process_fft(
+                &data.visibility,
+                data.sectors_read,
+                n,
+                data.header.sampling_speed,
+                &[],
+                2,
+            );
+            let mut reference = DelayTransform::new(n as usize, 1);
+            let start = Instant::now();
+            let mut expected = Vec::with_capacity(rows * n as usize);
+            for col in input.columns() {
+                expected.extend(reference.delay_bins(col));
+            }
+            elapsed[0] += start.elapsed();
+            let start = Instant::now();
+            let actual = process_ifft(&input, n, rows);
+            elapsed[1] += start.elapsed();
+            assert!(actual.iter().copied().eq(expected), "{}", path.display());
+            count += 1;
+        }
+        assert!(count > 0);
+        eprintln!("{count} files, serial vs adaptive {elapsed:?}");
     }
 }

@@ -24,9 +24,9 @@ use crate::contamination::{
     write_contamination_handoff, ContaminationPhaseCorrectionInput, ContaminationWindow,
 };
 use crate::fft::{
-    apply_phase_correction_in_place_at_frequency, apply_phase_correction_in_place_at_times,
-    cached_fft_plan, process_fft, process_fft_with_phase_correction_at_frequency,
-    process_fft_with_phase_correction_at_times, process_ifft,
+    apply_phase_correction_in_place_at_times, cached_fft_plan, process_fft,
+    process_fft_with_phase_correction_at_frequency, process_fft_with_phase_correction_at_times,
+    process_ifft,
 };
 use crate::fits_output::{write_fits_image, FitsAxis, FitsMetadata};
 use crate::header::{available_cor_sectors, parse_header, CorHeader};
@@ -49,7 +49,8 @@ use crate::read::{
 use crate::rfi::{detect_histogram_rfi, has_histogram_mode, parse_rfi_ranges, HistogramRfiResult};
 use crate::search;
 use crate::spike34m::{
-    apply_spike_interval_residual_correction, detect_auto_spikes, read_all_spectra, SpikePeak,
+    apply_spike_fullband_correction, apply_spike_residual_correction, detect_auto_spikes,
+    read_all_spectra, spike_elapsed_times, spikes_on_cross_grid,
 };
 use crate::stfft;
 use crate::utils::{
@@ -127,7 +128,12 @@ fn parse_scan_correct_file(path: &Path) -> Result<Vec<ScanCorrection>, Box<dyn E
         if line.starts_with('#') || line.trim().is_empty() {
             continue;
         }
-        let parts: Vec<&str> = line.split_whitespace().collect();
+        // Accept both the documented CSV and the legacy whitespace table.
+        if line.contains(',') && line.split(',').any(|field| field.trim().is_empty()) {
+            return Err(format!("Empty scan correction field: {line}").into());
+        }
+        let fields = line.replace(',', " ");
+        let parts: Vec<&str> = fields.split_whitespace().collect();
         if parts.len() < 5 {
             eprintln!(
                 "Warning: Skipping line with less than 5 columns in scan correct file: {}",
@@ -180,7 +186,16 @@ fn parse_scan_correct_file(path: &Path) -> Result<Vec<ScanCorrection>, Box<dyn E
             }
         };
 
-        let end_time = start_time + Duration::seconds(duration_sec.round() as i64);
+        if !delay.is_finite() || !rate.is_finite() || !duration_sec.is_finite() {
+            return Err(format!("Non-finite scan correction: {line}").into());
+        }
+        let nanos = (duration_sec * 1e9).round();
+        if nanos < 1.0 || nanos >= i64::MAX as f64 {
+            return Err(format!("Invalid scan duration: {duration_sec}").into());
+        }
+        let end_time = start_time
+            .checked_add_signed(Duration::nanoseconds(nanos as i64))
+            .ok_or("Scan correction end time out of range")?;
         corrections.push(ScanCorrection {
             start_time,
             end_time,
@@ -550,13 +565,17 @@ pub fn process_cor_file(
         None
     };
 
-    let spike34m_peaks: Option<Vec<SpikePeak>> = if let Some(spike_path) = &args.spike34m {
+    let spike34m_peaks = if let Some(spike_path) = &args.spike34m {
         let (auto_header, auto_spectra, _) = read_all_spectra(spike_path)?;
         let spikes = detect_auto_spikes(&auto_header, &auto_spectra);
         if spikes.len() < 2 {
             return Err("--spike34 found fewer than two YAMAGU34 auto-correlation spikes".into());
         }
-        Some(spikes)
+        Some(spikes_on_cross_grid(
+            &spikes,
+            &auto_header,
+            &processing_header,
+        ))
     } else {
         None
     };
@@ -767,6 +786,7 @@ pub fn process_cor_file(
             || manual_acel_correct != 0.0
             || args.jerk_correct != 0.0
             || args.snap_correct != 0.0
+            || spike34m_peaks.is_some()
             || (primary_search_mode.is_some() && !fringe_search);
         let recorded_epochs = if args.contamination.is_some() {
             let first = first_sector();
@@ -817,81 +837,6 @@ pub fn process_cor_file(
             );
         }
 
-        // --spike34 uses the full-band fringe solution as the reference
-        // frame. Only after that global correction do we fit the residual
-        // phase/rate of every channel and smooth it between the detected
-        // YAMAGU34 spikes. Applying each sub-band search result independently
-        // would erase the physical full-band phase trend and can reduce SNR.
-        let mut spike34_applied_delay = 0.0f32;
-        let mut spike34_applied_rate = 0.0f32;
-        if let Some(spikes) = &spike34m_peaks {
-            let mut fullband_args = args.clone();
-            fullband_args.spike34m = None;
-            fullband_args.search = vec!["peak".to_string()];
-            fullband_args.frequency = false;
-            // Force the final FFT evaluation so the global solution has the
-            // same phase convention as the user-visible spectrum/search path.
-            fullband_args.spectrum = true;
-            fullband_args.plot = false;
-            fullband_args.raw_visibility = false;
-            fullband_args.delay_correct = 0.0;
-            fullband_args.rate_correct = 0.0;
-            fullband_args.acel_correct = 0.0;
-            fullband_args.jerk_correct = 0.0;
-            fullband_args.snap_correct = 0.0;
-            fullband_args.rate_padding = 1;
-            let fullband = search::run_peak_search(
-                &complex_vec,
-                &processing_header,
-                actual_length,
-                physical_length,
-                effective_integ_time,
-                &current_obs_time,
-                &file_start_time,
-                &rfi_ranges,
-                &bandpass_data,
-                &fullband_args,
-                pp,
-                fullband_args.cpu,
-                None,
-            )?;
-            let fullband_delay = fullband.analysis_results.residual_delay;
-            let fullband_rate = if physical_length > 1 {
-                fullband.analysis_results.residual_rate
-            } else {
-                0.0
-            };
-            spike34_applied_delay = fullband_delay;
-            spike34_applied_rate = fullband_rate;
-            apply_phase_correction_in_place_at_frequency(
-                complex_vec.to_mut(),
-                fft_point_half_used,
-                fullband_rate,
-                fullband_delay,
-                0.0,
-                0.0,
-                0.0,
-                effective_integ_time,
-                header.sampling_speed as u32,
-                effective_fft_point as u32,
-                0.0,
-                processing_header.observing_frequency,
-            );
-            let spectra: Vec<Vec<C32>> = complex_vec
-                .chunks(fft_point_half_used)
-                .map(|row| row.to_vec())
-                .collect();
-            let corrected_spectra = apply_spike_interval_residual_correction(
-                &processing_header,
-                &spectra,
-                effective_integ_time,
-                spikes,
-            );
-            complex_vec = Cow::Owned(corrected_spectra.into_iter().flatten().collect());
-        }
-
-        let current_length = actual_length;
-
         let mut loop_args = args.clone();
         loop_args.channel_origin_bins = channel_origin_bins;
         loop_args.delay_correct = 0.0;
@@ -900,6 +845,34 @@ pub fn process_cor_file(
         loop_args.jerk_correct = 0.0;
         loop_args.snap_correct = 0.0;
         loop_args.rate_padding = 1;
+
+        let mut spike34_applied_delay = 0.0f32;
+        let mut spike34_applied_rate = 0.0f32;
+        if let Some(spikes) = &spike34m_peaks {
+            let elapsed = spike_elapsed_times(&sector_time_offsets, effective_integ_time);
+            (spike34_applied_delay, spike34_applied_rate) = apply_spike_fullband_correction(
+                complex_vec.to_mut(),
+                &processing_header,
+                effective_integ_time,
+                &elapsed,
+                &loop_args,
+                &current_obs_time,
+                &file_start_time,
+                &rfi_ranges,
+                &bandpass_data,
+            )?;
+            apply_spike_residual_correction(
+                complex_vec.to_mut(),
+                &processing_header,
+                &elapsed,
+                spikes,
+                &loop_args,
+                &rfi_ranges,
+                bandpass_data.as_deref(),
+            );
+        }
+
+        let current_length = actual_length;
 
         let (
             mut analysis_results,
@@ -2780,5 +2753,32 @@ mod output_directory_tests {
             frinz_output_dir(input, true),
             PathBuf::from("/data/session/frinZ/inbeamVLBI")
         );
+    }
+}
+
+#[cfg(test)]
+mod scan_table_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_and_csv_keep_half_open_fractional_intervals() {
+        for row in ["2026/019 02:59:00,0.25,1,-2", "2026/019 02:59:00 0.25 1 -2"] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), row).unwrap();
+            let table = parse_scan_correct_file(file.path()).unwrap();
+            let start = parse_flag_time("2026019025900").unwrap();
+            assert_eq!(find_correction_for_time(&table, &start), Some((1., -2.)));
+            assert_eq!(table[0].end_time, start + Duration::milliseconds(250));
+            assert_eq!(find_correction_for_time(&table, &table[0].end_time), None);
+        }
+    }
+
+    #[test]
+    fn invalid_corrections_fail_without_panicking() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for values in ["1e300 0 0", "0 1 2", "1 NaN 0", "1 0 inf", "1,,2,3"] {
+            std::fs::write(file.path(), format!("2026/019 02:59:00 {values}")).unwrap();
+            assert!(parse_scan_correct_file(file.path()).is_err());
+        }
     }
 }

@@ -73,6 +73,26 @@ pub fn open_input_data(path: &Path) -> Result<InputData, Box<dyn Error>> {
     }
 }
 
+/// Use the same raw, copy-on-write subtraction before any sky-domain analysis.
+pub(crate) fn open_sky_data(
+    path: &Path,
+    args: &crate::args::Args,
+) -> Result<InputData, Box<dyn Error>> {
+    let Some(model) = &args.contamination_subtract else {
+        return open_input_data(path);
+    };
+    let mut input = open_input_data_copy_on_write(path)?;
+    crate::contamination::apply_contamination_subtract(
+        input
+            .as_mut_slice()
+            .ok_or("expected writable private mapping")?,
+        path,
+        model,
+        args.bandpass.as_deref(),
+    )?;
+    Ok(input)
+}
+
 pub fn open_input_data_copy_on_write(path: &Path) -> Result<InputData, Box<dyn Error>> {
     if is_zstd_input(path) {
         let decoded = decompress_to_file(path)?;

@@ -4,7 +4,8 @@ use crate::args::Args;
 use crate::header::parse_header;
 use crate::input_support::open_input_data;
 use crate::npy_output::{npz_sidecar_path, NamedNpz, NpyMeta};
-use crate::png_compress::{compress_png_with_mode, CompressQuality};
+use crate::plot_bitmap::PlotBitmap;
+use crate::png_compress::CompressQuality;
 use crate::read::read_sector_metadata;
 use crate::utils::radec2azalt;
 use chrono::{DateTime, Duration, TimeZone, Timelike, Utc};
@@ -254,7 +255,9 @@ fn draw_uptime_plot(
     station1_label: &str,
     station2_label: &str,
 ) -> Result<(), Box<dyn Error>> {
-    let root = BitMapBackend::new(path, CANVAS_SIZE).into_drawing_area();
+    let root = PlotBitmap::new(path, CANVAS_SIZE)
+        .with_legacy_compression(CompressQuality::Low)
+        .into_drawing_area();
     root.fill(&WHITE)?;
     let areas = root.split_evenly((2, 1));
 
@@ -289,12 +292,11 @@ fn draw_uptime_plot(
     )?;
 
     root.present()?;
-    compress_png_with_mode(path, CompressQuality::Low);
     Ok(())
 }
 
 fn draw_single_chart(
-    area: &DrawingArea<BitMapBackend, Shift>,
+    area: &DrawingArea<PlotBitmap<'_>, Shift>,
     observation_station1: &[(f64, f64)],
     observation_station2: &[(f64, f64)],
     full_day_station1: &[(f64, f64)],

@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub(crate) const PLOT_FONT_SCALE: f64 = 1.2;
 pub(crate) const LEGEND_FONT_SCALE: f64 = 1.2;
@@ -13,20 +14,45 @@ pub(crate) const RFI_WINDOW_RADIUS: usize = 4;
 pub(crate) const RFI_SIGMA_CUT: f64 = 6.0;
 pub(crate) const RFI_RATIO_CUT: f64 = 2.5;
 
-/// Linear interpolation of detected amplitudes. Missing samples remain missing;
-/// exact endpoints (including a one-sample series) are valid observations.
-pub(crate) fn interpolate_amplitude(series: &[(f64, f64)], target: f64) -> Option<f64> {
-    if !target.is_finite() || series.is_empty() {
-        return None;
+pub(crate) struct Progress<'a> {
+    label: &'a str,
+    total: usize,
+    completed: Mutex<usize>,
+}
+
+impl<'a> Progress<'a> {
+    pub(crate) fn new(label: &'a str, total: usize) -> Self {
+        eprintln!("[pulsar_gating] {label} 0/{total}");
+        Self {
+            label,
+            total,
+            completed: Mutex::new(0),
+        }
     }
-    if target < series[0].0 || target > series.last()?.0 {
-        return None;
+
+    pub(crate) fn advance(&self) {
+        let mut completed = self.completed.lock().unwrap();
+        *completed += 1;
+        if *completed == self.total || completed.is_multiple_of(self.total.div_ceil(10).max(1)) {
+            eprintln!(
+                "[pulsar_gating] {} {}/{}",
+                self.label, *completed, self.total
+            );
+        }
     }
-    let right = series.partition_point(|&(time, _)| time < target);
+}
+
+// Exact samples remain usable at the edges of gaps and of the observation.
+fn interpolate_amplitude(
+    series: &[(f64, f64)],
+    right: usize,
+    target: f64,
+    gaps_after: &[bool],
+) -> Option<f64> {
     if right < series.len() && series[right].0 == target {
         return series[right].1.is_finite().then_some(series[right].1);
     }
-    if right == 0 || right == series.len() {
+    if right == 0 || right == series.len() || gaps_after.get(right - 1) == Some(&true) {
         return None;
     }
     let (t0, v0) = series[right - 1];
@@ -38,11 +64,36 @@ pub(crate) fn interpolate_amplitude(series: &[(f64, f64)], target: f64) -> Optio
     Some(v0 * (1.0 - fraction) + v1 * fraction)
 }
 
+pub(crate) fn dedisperse_amplitudes(
+    channels: &[Vec<(f64, f64)>],
+    delays: &[f64],
+    gaps_after: &[bool],
+    mut record: impl FnMut(usize, usize, f64),
+) -> Vec<(f64, f64)> {
+    let mut band: Vec<_> = channels[0].iter().map(|&(t, _)| (t, 0.0)).collect();
+    for (channel, (series, &delay)) in channels.iter().zip(delays).enumerate() {
+        let mut right = 0;
+        for (row, (time, sum)) in band.iter_mut().enumerate() {
+            let target = *time - delay;
+            while right < series.len() && series[right].0 < target {
+                right += 1;
+            }
+            if let Some(amp) = interpolate_amplitude(series, right, target, gaps_after) {
+                *sum += amp;
+                record(row, channel, amp);
+            } else {
+                *sum = f64::NAN;
+            }
+        }
+    }
+    band
+}
+
 pub(crate) fn dispersion_delays(freqs_mhz: &[f64], reference_mhz: f64, dm: f64) -> Vec<f64> {
     const K_SECONDS_MHZ2: f64 = 4.148_808e3;
     freqs_mhz
         .iter()
-        .map(|&freq| K_SECONDS_MHZ2 * dm * (reference_mhz.powi(-2) - freq.powi(-2)))
+        .map(|&freq| K_SECONDS_MHZ2 * (reference_mhz.powi(-2) - freq.powi(-2)) * dm)
         .collect()
 }
 
@@ -64,6 +115,9 @@ impl RfiCutReport {
 }
 
 pub(crate) fn compress_plot_png(path: &Path) {
+    if !frinZ::plot_bitmap::legacy_png() {
+        return;
+    }
     let Ok(metadata) = fs::metadata(path) else {
         return;
     };
@@ -320,23 +374,24 @@ pub(crate) fn finite_segments(data: &[(f64, f64)]) -> Vec<Vec<(f64, f64)>> {
 mod tests {
     use super::*;
     #[test]
-    fn interpolation_retains_exact_endpoints_and_missing_samples() {
-        let s = [(0.0, 1.0), (1.0, 2.0)];
-        assert_eq!(interpolate_amplitude(&s, 0.0), Some(1.0));
-        assert_eq!(interpolate_amplitude(&s, 1.0), Some(2.0));
-        assert_eq!(interpolate_amplitude(&s, 0.5), Some(1.5));
-        assert_eq!(interpolate_amplitude(&s, -0.1), None);
-        assert_eq!(interpolate_amplitude(&[(0.0, 1.0)], 0.0), Some(1.0));
-        assert_eq!(
-            interpolate_amplitude(&[(0.0, f64::NAN), (1.0, 1.0)], 0.5),
-            None
-        );
+    fn dedispersion_preserves_endpoints_and_does_not_interpolate_across_gaps() {
+        let channels = vec![vec![(0.0, 1.0), (1.0, 2.0), (3.0, 4.0)]];
+        let identity = dedisperse_amplitudes(&channels, &[0.0], &[false, true], |_, _, _| {});
+        assert_eq!(identity, channels[0]);
+        let shifted = dedisperse_amplitudes(&channels, &[-0.5], &[false, true], |_, _, _| {});
+        assert_eq!(shifted[0].1, 1.5);
+        assert!(shifted[1].1.is_nan());
+        assert!(shifted[2].1.is_nan());
     }
 }
 
 /// Stable assignment at exact phase-bin boundaries (e.g. 1/3 * 3).
 pub(crate) fn phase_bin(time: f64, origin: f64, period: f64, bins: usize) -> usize {
-    let scaled = ((time - origin) / period).rem_euclid(1.0) * bins as f64;
+    phase_bin_from_cycles((time - origin) / period, bins)
+}
+
+pub(crate) fn phase_bin_from_cycles(cycles: f64, bins: usize) -> usize {
+    let scaled = (cycles - cycles.floor()) * bins as f64;
     let nearest = scaled.round();
     let stable = if (scaled - nearest).abs() < 1e-10 {
         nearest

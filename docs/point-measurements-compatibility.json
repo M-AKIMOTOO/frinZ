@@ -1,0 +1,1232 @@
+{
+  "comparison": "tools/check_frinz_cli.py",
+  "before": "ad55c007ecb2c32751beb995a9006fa96d34137bdc79a33ff88b636eb8da639a",
+  "after": "28ba3cd357c1ec780c270c62bd1b9ce5db95cf5e217f6f3be6a33ac1f407da32",
+  "inputs": "SHA-256 values recorded in point-measurements-validation.json",
+  "matching_cases": [
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/ORTN_GMRT1_2025134120143_J0953+0755_T64.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "8ce4bdb6cb2979c72a30d4f1f0ee310d73ba8616dbf34161643ba81a3c9dad3d"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_HITACH32_2025302081500_yi-corr.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "63ac29a66f804943b963b29f224223d2db803a16c0acc5a07f630e47f9b3d80c"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU32_2025309150600T2025310003600_x_cormerge.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "c8e03dd3467d1d5f1ce9472fa4e613e961d889322e43a4ef824a7e4c1de065b7"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU32_2026155123000_c.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "48f59665f13c986b118dc9f1e8e610339e93960b277c7e05a9f2927f43450b42"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2021156183500_all.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "430fefadb88a12884c7318561d9efd2add3488d02fa713d376c306b23d010928"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2023266071400_x.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "d8c27dd29b6dae90472ef2601e43246034b4c8a016f7ac03f0cd3d2855e1ca62"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2023266071600_x.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "952d16445903b0d1977bd63b1bfdac3b1c110891498d5d5e446e24eccd551cec"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2025309150600T2025310003600_x_cormerge.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "77702668f9bf5778d6f07c37a50afa922006473e6f508504221dde23d8dd7e7d"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019023400_c.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "f0f2d5262054aedd1b79a0402a32fe369b842a64dff1b199d48911bb8096f428"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019023400_x.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "641d2007a70b06cdbb9f56e60efa71e1c34e6306fd3aba3a1b1c3f8ba6860d26"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_c.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "4c21343b623cbbeffe25f2f66334a4644bcbbf5fc4844e0f193ddd518e33e356"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "b571a84a7a159d2c2f8ce3beede4f9e35312a45677025238b208da395cce27c7"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019032400_c.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "1c120db9f6253b865b3e5d1116dcdc8a902eb0f0758b95575279a9461fa5590c"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019032400_x.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "f04b86be9e87be323ec14806fa9982564a3a8f96232647502eeea22792a18b03"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026104160000_x.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "889e06730ce3b444a5f01809835b22b8454bcca8bc9108b39da3f0102861cdfe"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026114083000_1.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "658ba0b6000fb1a99ef77b3f924ae50dc4fa03540fb63c8af2a1625a690b2577"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026155123000_c.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "fadb110bb42da7555b0bcef80738c41be73679040bce72fcccb63946f603443a"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026159003830_c.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "b5329bb88474c7e9c8913f005f483a7772b2958951e44ef9f4422566772a366f"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026268121900_x.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "b10e3b424d1c854f564b9cdb3b02ebacac7020db8e116be2ac70f7f03bf0912d"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026270073600_c.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "921b36d65e0842e88bc6edf1cf33301ae18192772df222671fd382fc7effc871"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_HITACH32_2023262084600_x.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "44b2c162fd8c5729995678923240f0f5f6768208c3ba884c011be639976b9908"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_HITACH32_2023262102100_all.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "fecd8548aa6efe76cdd91ad3c5ea6d368e8c330a35ba9478bb4d96b821bd6561"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_HITACH32_2023262102100_x.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "a3c97f2527c897b2e3255ebba7389f7726c514b708e67a816809320d877a5d2c"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_HITACH32_2023262102100_x_mkcor.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "f466d8714885e6d7dd46aabcfbaa3169ee0952f2f2892502670e7304cff9fa4f"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_HITACH32_2026029080000_c.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "086490434895ac162bfaef9fb7de6909c023a6a9593ce5bc97ce0cbec43d07cd"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_HITACH32_2026029081530T2026029154530_cormerge.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "ffb11fe19af7d4248fa082379cf5a8ed2420e91eea101eb4bc7525a3d7ee0416"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_HITACH32_2026029081830T2026029154830_cormerge.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "856806fac5fd6267058863f090c15a0c661ac238e28d7e2f7fd2e45a9b5e54e0"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_HITACH32_2026029081830_c.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "42c4bec09695a3afe0a33342c3a44e05939056765bcef70f9b3baca9e83f3642"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_HITACH32_2026029082100T2026029152100_c_cormerge.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "ce0820fb953f93c39a3898141f141f57a3019fa38268ce9d26b49d6586665389"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_HITACH32_2026029082100T2026029152100_cormerge.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "ca9f12be5811fdd9caa65098c80ae87fa1bda4cfed2342c53a5f15737ada1ff3"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_HITACH32_2026029082100T2026029152100_cormerge_mkcor.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "1edf9a57bb8565d02c0f554eb351e8b54c7e036fa836abfd0557215998402281"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_YAMAGU34_2023262084600_x.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "c50bd1d70a07f3442c013ea357dd08c7407847abb035775c02ef99aef1cd2118"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_YAMAGU34_2023262102100_x.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "b7e635a944463949a4f1c42b9cd3cfacb18a7432e8511b5114c5dc66742726b9"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_YAMAGU34_2025309150600T2025310003600_x_cormerge.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "e947654fe0b76bf6028ae0156f159bbddb750accf77deb6e859ee73a019436e7"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_YAMAGU34_2026155123000_c.cor",
+        "--length",
+        "16",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "efe2da38b98a9a96f429d1ad251f1d7f3583b8aae3e4cd558e10b04999b02594"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--search",
+        "peak",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "f7b2d171219711620c3f8bea38e4449152b409b28e931f3220e92d358e82cdf2"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--search",
+        "deep",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "6595f0e99f6152b0a940a4cfbf48ecf03acb3e0df7ba31c166f02d0523ccbec2"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--search",
+        "deep2",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "1612b8c65ee9bfb1ba93d0b74a3d11677960ec7c52ec19f468872bc76eae5ea5"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--search",
+        "coherent",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "f7b2d171219711620c3f8bea38e4449152b409b28e931f3220e92d358e82cdf2"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--search",
+        "group-delay",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "79dca22af88d7fd36fb75de3f302dfaa6c989b769128e15ae9ccc81f3f8f3a38"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--search",
+        "fringe",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "a29e0e23e365f91f6764544bedd707b45b5853664033d818b5cbfbc5a336cfdd"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--search",
+        "rate",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "e1b178a625524e7afc1fdf67caa2ed7a6c5b53e8f1516def5e192714ab9bf085"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--search",
+        "acel",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "912cee0241ef6654c63bdba369b579f5e9bfb027b2aa2de5cc85c83931c39a83"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--skip",
+        "1",
+        "--loop",
+        "2",
+        "--stfft",
+        "4",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "5a660be4c7b15d3ce85d2acb6e40bbd4c075754c51aac2533c7b7aa4790c5669"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--rfi",
+        "1,3",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "8a00c47ba44f011c36f8868f56f28c0f55b567c3f3632079bf5276e3dd615769"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--rfi",
+        "histogram",
+        "count:2",
+        "bins:64",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "c2561fb606e03e855a3d3b9e9986e81deda0c248ea3c994095033deb836d8242"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--plot",
+        "--rate-padding",
+        "2"
+      ],
+      "exit_status": 0,
+      "result_sha256": "6920a4756bfb66d2939b2e68f692753a1ca09404d29900f05794f2929a0bfb6a"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--output-plane"
+      ],
+      "exit_status": 0,
+      "result_sha256": "409d9ca201814f0f5e8280b59c03ae503b3e55aa897f7ab5843111654b5ac49f"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--fits"
+      ],
+      "exit_status": 0,
+      "result_sha256": "0c81f79162db02fe5ed5f069cd3550f419be5c313acffa30fa9b1827fb35c86c"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--frequency",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "3e0ad1b49b6390af2e5e8d1b5fb97f6a8b7ceff380d99cc14d7cc5da5212c7bf"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--cor2bin"
+      ],
+      "exit_status": 0,
+      "result_sha256": "1bd6781870d3dc575d0c17f7ca636692dcb2f533721a4309c530613d5897c455"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--spectrum"
+      ],
+      "exit_status": 0,
+      "result_sha256": "d96201f3967ab09e84177b4f6d4ed177a48d75100ec7e4704e9554b54be9770e"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--npz",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "b571a84a7a159d2c2f8ce3beede4f9e35312a45677025238b208da395cce27c7"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--delay-correct",
+        "1",
+        "--rate-correct",
+        "0.01",
+        "--acel-correct",
+        "0.001",
+        "--jerk-correct",
+        "0.0001",
+        "--snap-correct",
+        "0.00001",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "22c4657e4fdaf02cedb5f4c6d7242da1ee003a22700164e5cf7792dba902290c"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--scan-correct",
+        "missing.csv"
+      ],
+      "exit_status": 1,
+      "result_sha256": "121a78e6a361feb76dc344f78d68c37f130b447e66592ba3bd28ca0f6c8cf80d"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--spike34",
+        "missing.cor"
+      ],
+      "exit_status": 1,
+      "result_sha256": "121a78e6a361feb76dc344f78d68c37f130b447e66592ba3bd28ca0f6c8cf80d"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--drange",
+        "-4",
+        "4",
+        "--rrange",
+        "-0.1",
+        "0.1",
+        "--mask",
+        "1",
+        "2",
+        "0",
+        "0.1",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "b571a84a7a159d2c2f8ce3beede4f9e35312a45677025238b208da395cce27c7"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--frequency",
+        "--frange",
+        "1",
+        "10"
+      ],
+      "exit_status": 0,
+      "result_sha256": "ff46bce127ee5948736d29f4a94a1735f4443044aace52c60f6e2ed407dede7d"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--cumulate",
+        "2"
+      ],
+      "exit_status": 0,
+      "result_sha256": "0f439ff398c2bce8c261b10d46274e054a2d33f840bf88b97f13b6da509dae0b"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--add-plot",
+        "--loop",
+        "3"
+      ],
+      "exit_status": 0,
+      "result_sha256": "e7c9d691769d64e9133256dc069754949790b297eaa0f25566226832779ca23c"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--wwz",
+        "--loop",
+        "3"
+      ],
+      "exit_status": 0,
+      "result_sha256": "109baf7e3e16bfcfd4b1999d05bb5b25540b3b1ab409d0be8b79eca0d807eb7d"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--header"
+      ],
+      "exit_status": 0,
+      "result_sha256": "3ac2c3a9f3657e5b9ec21d44a26c6b6066e8c8805eb9ecf4388c849ccb2ca815"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--fft-rebin",
+        "128"
+      ],
+      "exit_status": 0,
+      "result_sha256": "d13dcb10629a24e9edb7dba49fbd03498096d739410142349806e1f899a7b21c"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--inband",
+        "16"
+      ],
+      "exit_status": 0,
+      "result_sha256": "3b8025332b3795c5bbe162986884fc8149713b63b7d4ee89fd619db220771ca0"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--in-beam"
+      ],
+      "exit_status": 0,
+      "result_sha256": "118cd7f984809822d0767d312101fc9f3219958e9af60ae68c36da18392933b8"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--search",
+        "deep",
+        "--iter",
+        "2",
+        "--cpu",
+        "2"
+      ],
+      "exit_status": 0,
+      "result_sha256": "691ae48ced3706252f900f62440035dde98d12ed6815a7eccfc925cca44fc1ca"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--dynamic-spectrum"
+      ],
+      "exit_status": 0,
+      "result_sha256": "42e9108f81982f927929ecb68aa60546c22a194e2af92cb3367f9daf94716b13"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--bandpass",
+        "missing.npz"
+      ],
+      "exit_status": 1,
+      "result_sha256": "121a78e6a361feb76dc344f78d68c37f130b447e66592ba3bd28ca0f6c8cf80d"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--contamination"
+      ],
+      "exit_status": 0,
+      "result_sha256": "1e0499b058f136c33f4dd0d4cca145c17f879a736b83c8744bb6eb56863348b7"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--contamination-subtract",
+        "missing.npz"
+      ],
+      "exit_status": 1,
+      "result_sha256": "121a78e6a361feb76dc344f78d68c37f130b447e66592ba3bd28ca0f6c8cf80d"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--norm-acf"
+      ],
+      "exit_status": 1,
+      "result_sha256": "121a78e6a361feb76dc344f78d68c37f130b447e66592ba3bd28ca0f6c8cf80d"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--bandpass-table"
+      ],
+      "exit_status": 0,
+      "result_sha256": "4b6220683c96ba1eb1cf051ff6d5375c64a5e1b57f7b50a7f1c2a40370ca9930"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--flagging",
+        "pp",
+        "2",
+        "3",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "b6394f8b534d7ffb749eaa9b4dec51c61d5c6e6e99b78ba2952dd0f3e07ef3e7"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--allan-deviance",
+        "--loop",
+        "3"
+      ],
+      "exit_status": 0,
+      "result_sha256": "c1ce19e6606bbd9b98be5de6621179c2e588a0c4c88635d10a4d48bbbaa98d1f"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--raw-visibility"
+      ],
+      "exit_status": 0,
+      "result_sha256": "2e8369f6f7d874776b8321aed0e5934a400e673cd6f26484fb3f4153cca1c727"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--uv",
+        "1"
+      ],
+      "exit_status": 0,
+      "result_sha256": "be17fd532304ce535a012621ea18b3f58fe161ab90c39bf6779072949cea5854"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--maser",
+        "off:linear",
+        "band:10-100"
+      ],
+      "exit_status": 0,
+      "result_sha256": "da0bafd1d4f67f36f76b4ba3c587d4f4297dba782b377eb87097dcf7f7443d19"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--folding",
+        "period:4"
+      ],
+      "exit_status": 0,
+      "result_sha256": "3555927409755dade5914e82aaca5df9687b105c8234c06d108283241ba9eac6"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--multi-sideband",
+        "missing.cor",
+        "missing.npz",
+        "0",
+        "missing.cor",
+        "missing.npz",
+        "0"
+      ],
+      "exit_status": 1,
+      "result_sha256": "121a78e6a361feb76dc344f78d68c37f130b447e66592ba3bd28ca0f6c8cf80d"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--uptimeplot"
+      ],
+      "exit_status": 0,
+      "result_sha256": "a193e05981e2a5b7ea222c2d3acc24350d61574693b1aece60748826c21b83bf"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--scan-correct",
+        "scan.txt",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "1d0740b4894c1572b2aef9e1f7927a70c7c2f776fda55f81b29c713e8e603bf0"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--bandpass",
+        "generated.npz",
+        "--output"
+      ],
+      "exit_status": 0,
+      "result_sha256": "44a9710986cfa2ee17b76573ead172e00491f05147ea9a32d9a3a7d19f345ec8"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026155123000_c.cor",
+        "--length",
+        "16",
+        "--norm-acf"
+      ],
+      "exit_status": 0,
+      "result_sha256": "64bbcb972f7024a51e2378b2dd5cf548e487f13181aac3b5fe196e772261e230"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026155123000_c.cor",
+        "--length",
+        "16",
+        "--spike34",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU34_YAMAGU34_2026155123000_c.cor"
+      ],
+      "exit_status": 0,
+      "result_sha256": "10e32998a523711017f8f6e3da6f01e9365bc897ed7d96705f63d8391bbd8c49"
+    },
+    {
+      "args": [
+        "--plot",
+        "--frequency",
+        "--rate-padding",
+        "1",
+        "--multi-sideband",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_c.cor",
+        "-1",
+        "0",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "-1",
+        "0"
+      ],
+      "exit_status": 0,
+      "result_sha256": "b0006dcb7e98ee45d3eaf5af806a0770dc7aafe3445c85fbc09ff4303a6f93b7"
+    },
+    {
+      "args": [
+        "--phase-reference",
+        "hybrid",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "8",
+        "8",
+        "5"
+      ],
+      "exit_status": 0,
+      "result_sha256": "6ed2134097e1cc7cc010ba01631f5e7a0a428fd484df8477a2c4824e78c057cc"
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--mkcor",
+        "--delay-correct",
+        "0.25"
+      ],
+      "exit_status": 0,
+      "result_sha256": "27e62ae839f56b71369674c1ba236b6f1d6982a59b22bea3aa5357ad8debeabd"
+    },
+    {
+      "args": [
+        "--phase-reference",
+        "hybrid",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "16",
+        "16",
+        "1"
+      ],
+      "exit_status": 1,
+      "result_sha256": "f00c0383bdf7c84c3085332399b830598fd5dba5235db0a6a4a017768a58a7a9"
+    },
+    {
+      "args": [
+        "--closure-phase",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor"
+      ],
+      "exit_status": 1,
+      "result_sha256": "bf8f294ba9bb6d5e0bb0bffb6fdd0c874fbc80c0a78e60675e7c038aa9be98ce"
+    },
+    {
+      "args": [
+        "--history"
+      ],
+      "exit_status": 0,
+      "result_sha256": "35fdac22ac92ebb103c585a93867644e02940bb4d5d4c29d2d84e88f918076b2"
+    }
+  ],
+  "changed_cases": [
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--fringe-rate-map"
+      ],
+      "old": {
+        "status": 0,
+        "stdout": "9f464f5f3f472c954cadeced44588119809622da8e34ef7cb0dbbb2057cedd7e",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "files": {
+          "frinZ/frmap/YAMAGU32_YAMAGU34_2026019025900_x_beam.png": "2d52ba254cae6e1a5704069e553e6e68b00375b086cfc898c71f733f86b05d01",
+          "frinZ/frmap/YAMAGU32_YAMAGU34_2026019025900_x_frmap.png": "202e15d0a86f51d6dab1f84993364a6713bbeec89cdf4ca9c1293948bb0db699",
+          "frinZ/frmap/YAMAGU32_YAMAGU34_2026019025900_x_frmap_peak.png": "bfe5e45c41fd1e0de42bfbee2a6570028031adf42b190f83161d259c345b27ad",
+          "frinZ/frmap/YAMAGU32_YAMAGU34_2026019025900_x_uv.png": "c0214d67a893c8ac7af69b0248b5dc4b0cdc3a65e875b0fe9a0c4bde503d34fb"
+        },
+        "diagnostic": ""
+      },
+      "new": {
+        "status": 0,
+        "stdout": "b1deaf269a9b180d6eb1ef56fbab4e9a0dc9b7724e64c92f226ea0253bd2eeea",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "files": {
+          "frinZ/frmap/YAMAGU32_YAMAGU34_2026019025900_x_beam.png": "7e098bc2dc7e7df143dbe2d4258a79ce9c6a35c207c063e46c87a538429d2ce5",
+          "frinZ/frmap/YAMAGU32_YAMAGU34_2026019025900_x_frmap.png": "cf2e3487871873b6a38c41ab94fe92ae2b5b71e9de8562a994cb82e3508cc7cb",
+          "frinZ/frmap/YAMAGU32_YAMAGU34_2026019025900_x_uv.png": "25a2ca1c72d61bb7dcf9571241cf570b9ab82e0588b47733043f75d428ad9c32"
+        },
+        "diagnostic": ""
+      }
+    },
+    {
+      "args": [
+        "--input",
+        "/home/akimoto/program/rust/frinZ-rs/cor/YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--imaging"
+      ],
+      "old": {
+        "status": 0,
+        "stdout": "f11593162123d3edab98a8300edb4c7d09b6ab99ad9775615100709075c197c1",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "files": {
+          "frinZ/imaging/YAMAGU32_YAMAGU34_2026019025900_x_dirty.png": "e80c9cec0b3bf024ddac014813ee01214665df27bb6f8ea7b801ae73f1e24769",
+          "frinZ/imaging/YAMAGU32_YAMAGU34_2026019025900_x_dirty_beam.png": "9a136ffbc980676eef8d2dec887f2d992fe4421f63f1d46635cb24e5e5a18e94"
+        },
+        "diagnostic": ""
+      },
+      "new": {
+        "status": 0,
+        "stdout": "f11593162123d3edab98a8300edb4c7d09b6ab99ad9775615100709075c197c1",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "files": {
+          "frinZ/imaging/YAMAGU32_YAMAGU34_2026019025900_x_dirty.png": "8e4989b7256bf896633664c329f831281e60f9ac9d8bb4bff93f9897ae2b2aa6",
+          "frinZ/imaging/YAMAGU32_YAMAGU34_2026019025900_x_dirty_beam.png": "d04a4dadcc6b56b4a00bacfdbc9b63895edf9a2b0b667a43f067316f8bc4afe6"
+        },
+        "diagnostic": ""
+      }
+    },
+    {
+      "args": [
+        "--detail"
+      ],
+      "old": {
+        "status": 0,
+        "stdout": "549981d8774c589b3540f76e025bb3068e29d438c3e7a5b86867faced66d60c6",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "files": {},
+        "diagnostic": ""
+      },
+      "new": {
+        "status": 0,
+        "stdout": "a821eac2123ea597657d7dba10edb9a4b2b1496a34aaec806e8728ad38d0b300",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "files": {},
+        "diagnostic": ""
+      }
+    },
+    {
+      "args": [
+        "--help"
+      ],
+      "old": {
+        "status": 0,
+        "stdout": "f276a9de400ccf14bcbafd245a40a82777fac242cecad2fff958551e7dcc570e",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "files": {},
+        "diagnostic": ""
+      },
+      "new": {
+        "status": 0,
+        "stdout": "8a6345c698d823a14f9b29e563c309b267a88b6abe8123a12d411405e49e40b4",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "files": {},
+        "diagnostic": ""
+      }
+    },
+    {
+      "args": [
+        "--version"
+      ],
+      "old": {
+        "status": 0,
+        "stdout": "d96bf051041db8f743ee8b59b7d6924a8be8dca7c0338846c9a09461bdc4a0ac",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "files": {},
+        "diagnostic": ""
+      },
+      "new": {
+        "status": 0,
+        "stdout": "5f675f4e4c504986b88422e23b078449bf1574f5e4416956b11c24710e2751ee",
+        "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "files": {},
+        "diagnostic": ""
+      }
+    }
+  ],
+  "repeated_new_build_runs": 3,
+  "repeated_cases": 95,
+  "repeated_generated_files_per_run": 197,
+  "repeated_builds_identical": true,
+  "all_exit_statuses_match": true,
+  "msb": {
+    "status": 0,
+    "stdout": "e843e9175e3bf765a723029881ba0734de56bca787d9a25808d5459f6222ed13",
+    "stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "files": {
+      "YAMAGU32_YAMAGU34_2026019025900_c_msbc2x.cor": "e01288aaf38ed577f848ab23d7af5f9fcc656e1ab4501fb3a09493d3ee985867",
+      "frinZ/multisideband/YAMAGU32_YAMAGU34_2026019025900_c_msb_freq_rate.png": "c3de870645797ac695bfc752b4c60be46426cd33355342d94850ff27a1f74055",
+      "frinZ/multisideband/YAMAGU32_YAMAGU34_2026019025900_c_msbc2x_freq_rate.log": "e843e9175e3bf765a723029881ba0734de56bca787d9a25808d5459f6222ed13"
+    },
+    "diagnostic": ""
+  }
+}

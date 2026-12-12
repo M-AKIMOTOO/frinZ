@@ -9,7 +9,8 @@ use crate::fft;
 use crate::header::{parse_header, CorHeader};
 use crate::npy_output::{npz_sidecar_path, NamedNpz, NpyMeta};
 use crate::output::write_phase_corrected_spectrum_binary;
-use crate::png_compress::{compress_png_with_mode, CompressQuality};
+use crate::plot_bitmap::PlotBitmap;
+use crate::png_compress::CompressQuality;
 use crate::processing::run_analysis_pipeline;
 use crate::read::{normalize_effective_integration_time, read_sector_header, read_visibility_data};
 use crate::rfi::parse_rfi_ranges;
@@ -1189,7 +1190,9 @@ fn plot_closure_phase(
     labels: &[String],
     rows: &[ClosureSample],
 ) -> Result<(), Box<dyn Error>> {
-    let drawing_area = BitMapBackend::new(path.to_str().unwrap(), (900, 620)).into_drawing_area();
+    let drawing_area = PlotBitmap::new(path, (900, 620))
+        .with_legacy_compression(CompressQuality::Low)
+        .into_drawing_area();
     drawing_area.fill(&WHITE)?;
     let (legend_area, chart_area) = drawing_area.split_vertically(50);
     legend_area.fill(&WHITE)?;
@@ -1295,11 +1298,14 @@ fn plot_closure_phase(
     draw_legend_entry("closure arg(B)", closure_color)?;
     draw_legend_entry("closure from phases", closure_from_phases_color)?;
 
+    drawing_area.present()?;
     Ok(())
 }
 
 fn plot_bispectrum(path: &Path, rows: &[ClosureSample]) -> Result<(), Box<dyn Error>> {
-    let drawing_area = BitMapBackend::new(path.to_str().unwrap(), (1000, 760)).into_drawing_area();
+    let drawing_area = PlotBitmap::new(path, (1000, 760))
+        .with_legacy_compression(CompressQuality::Low)
+        .into_drawing_area();
     drawing_area.fill(&WHITE)?;
     let split = drawing_area.split_vertically(410);
     let top = split.0;
@@ -1444,6 +1450,7 @@ fn plot_bispectrum(path: &Path, rows: &[ClosureSample]) -> Result<(), Box<dyn Er
         .label_font(("sans-serif", 18))
         .draw()?;
 
+    drawing_area.present()?;
     Ok(())
 }
 
@@ -1707,8 +1714,6 @@ pub fn run_closure_phase_analysis(
             let _ = std::fs::remove_file(npz_sidecar_path(&bis_png, legacy_flag));
         }
     }
-    compress_png_with_mode(&closure_png, CompressQuality::Low);
-    compress_png_with_mode(&bis_png, CompressQuality::Low);
 
     let third_station_meta = extract_third_station_meta(&loaded3.info.header, &refant_name);
     let out_header = patch_bispectrum_file_header(

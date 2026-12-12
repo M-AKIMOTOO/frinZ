@@ -88,13 +88,22 @@ pub fn in_delay_rate_mask(delay: f32, rate: f32, mask: Option<(f32, f32, f32, f3
     }
 }
 
+// Preserve the historical rounding of published measurements by default.
+#[cfg(feature = "precise-noise")]
+pub(crate) type NoiseSum = f64;
+#[cfg(not(feature = "precise-noise"))]
+pub(crate) type NoiseSum = f32;
+
 pub fn noise_level(array: ArrayView2<C32>, array_mean: C32) -> f32 {
     let (rows, cols) = array.dim();
     if rows == 0 || cols == 0 {
         return 0.0;
     }
-    let array_sum: f32 = array.iter().map(|x| (x - array_mean).norm()).sum();
-    array_sum / (rows * cols) as f32
+    let array_sum: NoiseSum = array
+        .iter()
+        .map(|x| (x - array_mean).norm() as NoiseSum)
+        .sum();
+    (array_sum / array.len() as NoiseSum) as f32
 }
 
 pub fn radec2azalt(

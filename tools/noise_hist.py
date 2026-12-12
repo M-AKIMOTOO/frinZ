@@ -17,6 +17,7 @@ NPZ 内の 2D-array 全要素をヒストグラム化する。
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -208,8 +209,6 @@ def draw_histogram(
     log_y: bool,
     dpi: int,
 ) -> None:
-    widths = np.diff(edges)
-
     fig, ax = plt.subplots(figsize=(8.0, 5.2))
     ax.stairs(counts, edges, fill=False, linewidth=1.0)
 
@@ -242,7 +241,8 @@ def draw_histogram(
 
     fig.tight_layout()
     output.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output, dpi=dpi)
+    options = {} if os.getenv("FRINZ_PNG_MODE") == "legacy" else {"compress_level": 1}
+    fig.savefig(output, dpi=dpi, pil_kwargs=options)
     plt.close(fig)
 
 

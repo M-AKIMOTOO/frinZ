@@ -119,7 +119,10 @@ const EXPLICIT_ALIASES: &[(&str, &[&str])] = &[
     ("bandpass_table", &["bptable"]),
     ("flagging", &["flag"]),
     ("allan_deviance", &["allan", "allan-dev"]),
-    ("fringe_rate_map", &["frmap"]),
+    (
+        "fringe_rate_map",
+        &["frmap", "fringe-rate-mapping", "fringe-rate-mappging"],
+    ),
     ("folding", &["fold"]),
     ("multi_sideband", &["msb"]),
 ];
@@ -138,15 +141,9 @@ fn with_aliases(mut command: Command) -> Command {
     command
 }
 
-fn add_prefix_aliases(mut command: Command, spec: &PrefixAliasSpec) -> Command {
-    for end in spec.min_len..spec.base.len() {
-        if !spec.base.is_char_boundary(end) {
-            continue;
-        }
-        let alias = &spec.base[..end];
-        command = command.mut_arg(spec.arg_id, |arg| arg.alias(alias));
-    }
-    command
+fn add_prefix_aliases(command: Command, spec: &PrefixAliasSpec) -> Command {
+    let aliases = (spec.min_len..spec.base.len()).filter_map(|end| spec.base.get(..end));
+    command.mut_arg(spec.arg_id, |arg| arg.aliases(aliases))
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -347,6 +344,22 @@ pub struct Args {
     #[arg(long = "in-beam")]
     pub in_beam: bool,
 
+    /// Fit an isolated point near the specified east/north offsets, without a fringe search.
+    #[arg(long, num_args = 2, value_names = ["L_MAS", "M_MAS"], allow_negative_numbers = true)]
+    pub measure_point: Vec<f64>,
+
+    /// Simultaneous, independently correlated, on-centre point calibrator.
+    #[arg(long, requires = "measure_point")]
+    pub reference_cor: Option<PathBuf>,
+
+    /// Restrict the point fit to one native, zero-based spectral channel.
+    #[arg(long, requires = "measure_point")]
+    pub point_channel: Option<usize>,
+
+    /// Number of contiguous groups for the delete-one-block jackknife.
+    #[arg(long, default_value_t = 12, requires = "measure_point")]
+    pub point_blocks: usize,
+
     /// Search iterations.
     #[arg(long, default_value_t = 5)]
     pub iter: u32,
@@ -458,6 +471,30 @@ impl Args {
     }
 
     pub fn validate_runtime(&self) -> Result<(), String> {
+        let maps =
+            usize::from(self.imaging.is_some()) + usize::from(self.fringe_rate_map.is_some());
+        if maps > 1 || (maps > 0 && (self.in_beam || self.contamination.is_some())) {
+            return Err("Run --imaging, --frmap, --in-beam and --contamination separately. Use --contamination-subtract to apply an existing model.".into());
+        }
+        if !self.measure_point.is_empty() {
+            if maps + usize::from(self.in_beam) != 1 || self.input.is_none() {
+                return Err(
+                    "--measure-point requires --input and one of --imaging, --frmap or --in-beam"
+                        .into(),
+                );
+            }
+            if self.in_beam && self.reference_cor.is_none() {
+                return Err(
+                    "--in-beam --measure-point requires a simultaneous --reference-cor".into(),
+                );
+            }
+            if self.measure_point.len() != 2 || !self.measure_point.iter().all(|x| x.is_finite()) {
+                return Err("Expected two finite offsets in mas".into());
+            }
+            if !(4..=64).contains(&self.point_blocks) {
+                return Err("--point-blocks must be between 4 and 64".into());
+            }
+        }
         if self.frequency && self.fringe_search() {
             return Err(
                 "--search fringe operates on the delay-rate plane; omit --frequency".into(),
@@ -562,6 +599,10 @@ impl Default for Args {
             inband: None,
             search: Vec::new(),
             in_beam: false,
+            measure_point: Vec::new(),
+            point_channel: None,
+            reference_cor: None,
+            point_blocks: 12,
             iter: 5,
             dynamic_spectrum: false,
             bandpass: None,
@@ -685,5 +726,37 @@ mod tests {
             4 * 8192 * 128 * 4
         );
         assert!(estimate_required_memory_bytes(u64::MAX, 2, 8).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn all_cli_aliases_resolve_to_the_original_option() {
+    let mut command = Args::command_with_aliases();
+    command.build();
+    let mut names = std::collections::HashMap::new();
+    for arg in command.get_arguments() {
+        for name in arg
+            .get_long_and_visible_aliases()
+            .unwrap_or_default()
+            .into_iter()
+            .chain(arg.get_all_aliases().unwrap_or_default())
+        {
+            if let Some(previous) = names.insert(name, arg.get_id().as_str()) {
+                assert_eq!(previous, arg.get_id().as_str(), "--{name}");
+            }
+        }
+    }
+    for spec in PREFIX_ALIASES {
+        for end in spec.min_len..spec.base.len() {
+            if let Some(alias) = spec.base.get(..end) {
+                assert_eq!(names.get(alias), Some(&spec.arg_id), "--{alias}");
+            }
+        }
+    }
+    for (id, aliases) in EXPLICIT_ALIASES {
+        for alias in *aliases {
+            assert_eq!(names.get(alias), Some(id), "--{alias}");
+        }
     }
 }

@@ -1,17 +1,23 @@
 #![allow(clippy::too_many_arguments)]
 
+use super::diagnostics::DiagnosticsArgs;
 use super::shared::{
-    compress_plot_png, detect_rfi_cut, dispersion_delays, finite_segments, interpolate_amplitude,
-    output_stem, phase_bin, prepare_output_directory, scaled_font_size, scaled_legend_font_size,
-    write_rfi_cut_report, RfiCutReport,
+    compress_plot_png, dedisperse_amplitudes, detect_rfi_cut, dispersion_delays, finite_segments,
+    output_stem, phase_bin, phase_bin_from_cycles, prepare_output_directory, scaled_font_size,
+    scaled_legend_font_size, write_rfi_cut_report, Progress, RfiCutReport,
 };
 use anyhow::{anyhow, Context, Result};
 use frinZ::header::{parse_header, CorHeader};
-use frinZ::read::read_visibility_data;
+use frinZ::input_support::open_input_data;
+use frinZ::plot_bitmap::PlotBitmap;
+use frinZ::read::{
+    read_visibility_data, EFFECTIVE_INTEG_TIME_OFFSET, FILE_HEADER_SIZE, SECTOR_HEADER_SIZE,
+};
 use num_complex::Complex;
 use plotters::coord::Shift;
 use plotters::prelude::*;
 use plotters::style::colors::colormaps::ViridisRGB;
+use rayon::prelude::*;
 use std::fs;
 use std::io::Cursor;
 use std::io::Write;
@@ -37,7 +43,7 @@ pub struct KnownArgs {
     pub full_output: bool,
 }
 
-fn draw_info_block(root: &DrawingArea<BitMapBackend<'_>, Shift>, lines: &[String]) -> Result<()> {
+fn draw_info_block(root: &DrawingArea<PlotBitmap<'_>, Shift>, lines: &[String]) -> Result<()> {
     let text_style =
         TextStyle::from(("sans-serif", scaled_font_size(20)).into_font()).color(&BLACK);
     let x_pos = 145;
@@ -56,43 +62,196 @@ fn draw_info_block(root: &DrawingArea<BitMapBackend<'_>, Shift>, lines: &[String
 
 #[derive(Debug, Clone)]
 pub(crate) struct SectorData {
+    pub(crate) start_s: f64,
+    pub(crate) end_s: f64,
     pub(crate) integ_time: f64,
     pub(crate) spectra: Vec<Complex<f32>>,
 }
 
-struct DedispersionOutputs {
+impl SectorData {
+    pub(crate) fn center_s(&self) -> f64 {
+        (self.start_s + self.end_s) / 2.0
+    }
+}
+
+pub(crate) struct Observation {
+    pub(crate) header: CorHeader,
+    pub(crate) sectors: Vec<SectorData>,
+    pub(crate) frequencies: Vec<f64>,
+    pub(crate) rfi_report: RfiCutReport,
+}
+
+impl Observation {
+    pub(crate) fn load(input: &Path, skip: u32, length: u32) -> Result<Self> {
+        let data = open_input_data(input)
+            .map_err(|error| anyhow!("failed to read input file {}: {error}", input.display()))?;
+        let mut cursor = Cursor::new(data.as_slice());
+        let header = parse_header(&mut cursor)?;
+        let mut sectors = load_sectors_with_limits(&mut cursor, &header, skip, length)?;
+        if sectors.is_empty() {
+            return Err(anyhow!("no sectors were read from the file"));
+        }
+        let frequencies = build_frequency_axis_mhz(&header);
+        if frequencies.iter().any(|f| !f.is_finite() || *f <= 0.0) {
+            return Err(anyhow!(
+                "dedispersion requires finite positive channel frequencies"
+            ));
+        }
+        eprintln!("[pulsar_gating] Detecting RFI channels");
+        let rfi_report = apply_rfi_cut_to_sectors(&mut sectors);
+        Ok(Self {
+            header,
+            sectors,
+            frequencies,
+            rfi_report,
+        })
+    }
+}
+
+pub(crate) struct DetectedBand {
+    pub(crate) channels: Vec<Vec<(f64, f64)>>,
+    pub(crate) weights: Vec<f64>,
+    pub(crate) gaps_after: Vec<bool>,
+}
+
+impl DetectedBand {
+    pub(crate) fn new(sectors: &[SectorData], channels: usize) -> Self {
+        let mut series = vec![Vec::with_capacity(sectors.len()); channels];
+        for sector in sectors {
+            let center = sector.center_s();
+            for (channel, &value) in series.iter_mut().zip(&sector.spectra) {
+                channel.push((center, value.norm() as f64));
+            }
+        }
+        let gaps_after = sectors
+            .windows(2)
+            .map(|pair| {
+                let [left, right] = [&pair[0], &pair[1]];
+                let span = (left.end_s - left.start_s).max(right.end_s - right.start_s);
+                // In older files an end stamp may be reconstructed from effective exposure.
+                right.start_s - left.end_s > span * 0.5
+            })
+            .collect();
+        Self {
+            channels: series,
+            weights: sectors.iter().map(|sector| sector.integ_time).collect(),
+            gaps_after,
+        }
+    }
+
+    pub(crate) fn dedisperse(&self, delays: &[f64]) -> Vec<(f64, f64)> {
+        dedisperse_amplitudes(&self.channels, delays, &self.gaps_after, |_, _, _| {})
+    }
+
+    pub(crate) fn common_grid_weights(
+        &self,
+        frequencies: &[f64],
+        count: usize,
+        max_dm: f64,
+        dm_at: impl Fn(usize) -> f64 + Sync,
+    ) -> Vec<f64> {
+        let times = &self.channels[0];
+        if !self.gaps_after.contains(&true)
+            && self.channels.iter().flatten().all(|p| p.1.is_finite())
+        {
+            // With complete input, the highest DM determines the common coverage.
+            let delays = dispersion_delays(frequencies, frequencies[0], max_dm);
+            let min = delays.iter().copied().fold(0.0, f64::min);
+            let max = delays.iter().copied().fold(0.0, f64::max);
+            return times
+                .iter()
+                .zip(&self.weights)
+                .map(|(&(time, _), &weight)| {
+                    if time - max >= times[0].0 && time - min <= times.last().unwrap().0 {
+                        weight
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+        }
+
+        let progress = Progress::new("Common DM coverage", count);
+        let valid = (0..count)
+            .into_par_iter()
+            .map(|i| {
+                let delays = dispersion_delays(frequencies, frequencies[0], dm_at(i));
+                let valid: Vec<_> = self
+                    .dedisperse(&delays)
+                    .iter()
+                    .map(|p| p.1.is_finite())
+                    .collect();
+                progress.advance();
+                valid
+            })
+            .reduce(
+                || vec![true; times.len()],
+                |mut valid, mask| {
+                    for (v, m) in valid.iter_mut().zip(mask) {
+                        *v &= m;
+                    }
+                    valid
+                },
+            );
+        self.weights
+            .iter()
+            .zip(valid)
+            .map(|(&weight, valid)| if valid { weight } else { 0.0 })
+            .collect()
+    }
+}
+
+struct DedispersionOutputs<'a> {
     dedispersed_time_series: Vec<(f64, f64)>,
     dedispersed_weights: Vec<f64>,
-    integrated_time_series: Vec<(f64, f64)>,
     raw_spectrum: Vec<(f64, f64)>,
-    spectra_heatmap: Vec<Vec<Complex<f32>>>,
+    spectra_heatmap: Vec<&'a [Complex<f32>]>,
     dedispersed_heatmap: Vec<Vec<Complex<f32>>>,
     raw_phase_heatmap: Vec<Vec<Complex<f32>>>,
     dedispersed_phase_heatmap: Vec<Vec<Complex<f32>>>,
     total_integration: f64,
-    pp_elapsed: Vec<f64>,
+    observation_span: f64,
+    pp_centers: Vec<f64>,
     pp_durations: Vec<f64>,
     dm_delay_min: Option<f64>,
     dm_delay_max: Option<f64>,
 }
 
-pub fn run(cli: KnownArgs) -> Result<()> {
+pub fn run(mut cli: KnownArgs, estimate_dm: bool, diagnostics: DiagnosticsArgs) -> Result<()> {
     validate_known_args(&cli)?;
-
-    let buffer = fs::read(&cli.input)
-        .with_context(|| format!("failed to read input file {}", cli.input.display()))?;
-    let mut cursor = Cursor::new(buffer.as_slice());
-
-    let header = parse_header(&mut cursor)?;
-
-    let mut sectors = load_sectors(&mut cursor, &header, &cli)?;
-    if sectors.is_empty() {
-        return Err(anyhow!("no sectors were read from the file"));
+    let observation = Observation::load(&cli.input, cli.skip, cli.length)?;
+    eprintln!("[pulsar_gating] Preparing detected amplitudes");
+    let band = DetectedBand::new(&observation.sectors, observation.frequencies.len());
+    if estimate_dm {
+        cli.dm = Some(super::unknown_pulsar::estimate_dm_at_period(
+            &cli,
+            &observation,
+            &band,
+        )?);
     }
+    run_loaded(&cli, &observation, &band, &diagnostics)
+}
 
-    let freq_axis_mhz = build_frequency_axis_mhz(&header);
-    let rfi_report = apply_rfi_cut_to_sectors(&mut sectors);
-    let dedisp_outputs = build_dedispersed_series(&sectors, &freq_axis_mhz, &cli)?;
+pub(crate) fn run_loaded(
+    cli: &KnownArgs,
+    observation: &Observation,
+    band: &DetectedBand,
+    diagnostics: &DiagnosticsArgs,
+) -> Result<()> {
+    validate_known_args(cli)?;
+    let Observation {
+        header,
+        sectors,
+        frequencies,
+        rfi_report,
+    } = observation;
+    eprintln!(
+        "[pulsar_gating] Dedispersing and folding at P={} s, DM={}",
+        cli.period,
+        cli.dm
+            .map_or_else(|| "none".to_string(), |dm| dm.to_string())
+    );
+    let dedisp_outputs = build_dedispersed_series(sectors, frequencies, cli, band)?;
 
     let folded = fold_profile(
         &dedisp_outputs.dedispersed_time_series,
@@ -104,35 +263,44 @@ pub fn run(cli: KnownArgs) -> Result<()> {
     let gated = compute_gated_aggregation(
         &dedisp_outputs,
         &gating,
-        &freq_axis_mhz,
+        frequencies,
         cli.period,
-        cli.bins,
+        &folded,
+        cli.full_output,
     );
 
     let output_dir = prepare_output_directory(&cli.input)?;
+    let valid_window = valid_time_window(
+        &dedisp_outputs.dedispersed_time_series,
+        &dedisp_outputs.dedispersed_weights,
+    )
+    .expect("dedispersion requires at least one valid sample");
+    let visibilities = compute_gated_visibilities(sectors, &gating, frequencies, cli, valid_window);
+    eprintln!("[pulsar_gating] Writing nominal gating products");
     write_outputs(
         &output_dir,
-        &cli,
-        &header,
+        cli,
+        header,
         &dedisp_outputs,
-        &freq_axis_mhz,
+        frequencies,
         header.observing_frequency / 1.0e6,
         &folded,
         &gating,
         gated.as_ref(),
-        &rfi_report,
+        rfi_report,
+        &visibilities,
     )?;
 
     print_summary(
-        &header,
-        &cli,
+        header,
+        cli,
         &dedisp_outputs,
         &folded,
         &gating,
         gated.as_ref(),
-        &rfi_report,
+        rfi_report,
     )?;
-    Ok(())
+    diagnostics.run(&output_dir, cli, observation, band, &gating, valid_window)
 }
 
 fn validate_known_args(cli: &KnownArgs) -> Result<()> {
@@ -155,7 +323,7 @@ fn validate_known_args(cli: &KnownArgs) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn load_sectors_with_limits(
+fn load_sectors_with_limits(
     cursor: &mut Cursor<&[u8]>,
     header: &CorHeader,
     skip: u32,
@@ -170,33 +338,42 @@ pub(crate) fn load_sectors_with_limits(
     };
 
     let mut sectors = Vec::with_capacity(max_length as usize);
+    let mut origin_ns = None;
+    let sector_size = SECTOR_HEADER_SIZE as usize + header.fft_point as usize * 4;
+    let progress = Progress::new("Read sectors", max_length as usize);
     for idx in 0..max_length {
         let loop_index = skip + idx;
-        let (mut spectra, _timestamp, _integ) =
+        let (mut spectra, timestamp, _) =
             read_visibility_data(cursor, header, 1, 0, loop_index as i32, false, &[])
                 .with_context(|| format!("failed to read sector {}", loop_index))?;
 
-        if spectra.is_empty() {
-            continue;
-        }
-        // Preserve the measured cadence: the general fringe reader rounds near
-        // powers of ten, which would accumulate pulsar phase errors over time.
-        let sector_size = 128 + header.fft_point as usize * 4;
-        let offset = 256 + loop_index as usize * sector_size + 112;
-        let bytes = cursor
-            .get_ref()
-            .get(offset..offset + 4)
-            .ok_or_else(|| anyhow!("missing sector integration time"))?;
-        let integ = f32::from_le_bytes(bytes.try_into().expect("four bytes")) as f64;
+        let start = FILE_HEADER_SIZE as usize + loop_index as usize * sector_size;
+        let record = &cursor.get_ref()[start..start + sector_size];
+        let offset = EFFECTIVE_INTEG_TIME_OFFSET as usize;
+        let integ = f32::from_le_bytes(record[offset..offset + 4].try_into().unwrap()) as f64;
         if !integ.is_finite() || integ <= 0.0 {
             return Err(anyhow!("invalid integration time in sector {}", loop_index));
         }
+        // Keep absolute timestamps in integer nanoseconds until after subtraction.
+        let start_ns =
+            timestamp.timestamp() * 1_000_000_000 + i64::from(timestamp.timestamp_subsec_nanos());
+        let origin = *origin_ns.get_or_insert(start_ns);
+        let start_s = (start_ns - origin) as f64 * 1e-9;
+        let end_sec = i32::from_le_bytes(record[8..12].try_into().unwrap());
+        let end_nanos = u32::from_le_bytes(record[12..16].try_into().unwrap());
+        let end_ns = i64::from(end_sec) * 1_000_000_000 + i64::from(end_nanos);
+        let end_s = if end_ns > start_ns && end_nanos <= 1_000_000_000 {
+            (end_ns - origin) as f64 * 1e-9
+        } else {
+            start_s + integ
+        };
+
         // The generic reader sanitizes invalid visibilities to zero. Restore
         // missingness here so corrupt samples cannot enter pulsar statistics.
-        let payload_offset = 256 + loop_index as usize * sector_size + 128;
-        for (chan, value) in spectra.iter_mut().enumerate() {
-            let start = payload_offset + chan * 8;
-            let bytes = &cursor.get_ref()[start..start + 8];
+        for (value, bytes) in spectra
+            .iter_mut()
+            .zip(record[SECTOR_HEADER_SIZE as usize..].chunks_exact(8))
+        {
             let re = f32::from_le_bytes(bytes[..4].try_into().expect("four bytes"));
             let im = f32::from_le_bytes(bytes[4..].try_into().expect("four bytes"));
             if !re.is_finite() || !im.is_finite() {
@@ -204,19 +381,33 @@ pub(crate) fn load_sectors_with_limits(
             }
         }
         sectors.push(SectorData {
+            start_s,
+            end_s,
             integ_time: integ,
             spectra,
         });
+        progress.advance();
+    }
+    if sectors.len() > 1 && origin_ns == Some(0) && sectors.iter().all(|s| s.start_s == 0.0) {
+        eprintln!(
+            "Sector timestamps are unset; pulse phases use cumulative effective integration times."
+        );
+        let mut elapsed = 0.0;
+        for sector in &mut sectors {
+            sector.start_s = elapsed;
+            elapsed += sector.integ_time;
+            sector.end_s = elapsed;
+        }
+    }
+    if sectors
+        .windows(2)
+        .any(|pair| pair[1].start_s <= pair[0].start_s || pair[1].center_s() <= pair[0].center_s())
+    {
+        return Err(anyhow!(
+            "sector timestamps must increase in file order for pulsar folding"
+        ));
     }
     Ok(sectors)
-}
-
-fn load_sectors(
-    cursor: &mut Cursor<&[u8]>,
-    header: &CorHeader,
-    cli: &KnownArgs,
-) -> Result<Vec<SectorData>> {
-    load_sectors_with_limits(cursor, header, cli.skip, cli.length)
 }
 
 pub(crate) fn apply_rfi_cut_to_sectors(sectors: &mut [SectorData]) -> RfiCutReport {
@@ -255,79 +446,38 @@ pub(crate) fn build_frequency_axis_mhz(header: &CorHeader) -> Vec<f64> {
         .collect()
 }
 
-fn build_dedispersed_series(
-    sectors: &[SectorData],
+fn build_dedispersed_series<'a>(
+    sectors: &'a [SectorData],
     freq_axis_mhz: &[f64],
     cli: &KnownArgs,
-) -> Result<DedispersionOutputs> {
+    band: &DetectedBand,
+) -> Result<DedispersionOutputs<'a>> {
     let channels = freq_axis_mhz.len();
-    if channels == 0 || sectors.is_empty() {
-        return Err(anyhow!("empty spectra or time series"));
-    }
-    if freq_axis_mhz.iter().any(|f| !f.is_finite() || *f <= 0.0) {
-        return Err(anyhow!(
-            "dedispersion requires finite positive channel frequencies"
-        ));
-    }
-    let mut elapsed = 0.0;
-    let mut pp_elapsed = Vec::with_capacity(sectors.len());
-    let mut pp_durations = Vec::with_capacity(sectors.len());
-    let mut centers = Vec::with_capacity(sectors.len());
-    let mut spectra_heatmap = Vec::with_capacity(sectors.len());
-    let mut channel_series = vec![Vec::with_capacity(sectors.len()); channels];
-    let mut raw_sums = vec![0.0; channels];
-    let mut raw_weights = vec![0.0; channels];
-    for sector in sectors {
-        let duration = sector.integ_time;
-        if !duration.is_finite() || duration <= 0.0 || sector.spectra.len() != channels {
-            return Err(anyhow!(
-                "invalid sector duration or inconsistent channel count"
-            ));
-        }
-        pp_elapsed.push(elapsed);
-        pp_durations.push(duration);
-        let center = elapsed + duration / 2.0;
-        centers.push(center);
-        elapsed += duration;
-        spectra_heatmap.push(sector.spectra.clone());
-        for (chan, &value) in sector.spectra.iter().enumerate() {
-            let amp = value.norm() as f64;
-            channel_series[chan].push((center, amp));
-            if amp.is_finite() {
-                raw_sums[chan] += amp * duration;
-                raw_weights[chan] += duration;
-            }
-        }
-    }
-    let delays = compute_dispersion_delays(freq_axis_mhz, freq_axis_mhz[0], cli.dm.unwrap_or(0.0));
+    let centers: Vec<_> = sectors.iter().map(SectorData::center_s).collect();
+    let spectra_heatmap: Vec<_> = sectors
+        .iter()
+        .map(|sector| sector.spectra.as_slice())
+        .collect();
+    let delays = dispersion_delays(freq_axis_mhz, freq_axis_mhz[0], cli.dm.unwrap_or(0.0));
     let mut dedispersed_heatmap = vec![vec![Complex::new(f32::NAN, 0.0); channels]; sectors.len()];
-    let mut dedispersed_time_series = Vec::with_capacity(sectors.len());
-    let mut dedispersed_weights = Vec::with_capacity(sectors.len());
-    for (row, &center) in centers.iter().enumerate() {
-        let mut sum = 0.0;
-        let mut complete = true;
-        for chan in 0..channels {
-            if let Some(amp) = interpolate_amplitude(&channel_series[chan], center - delays[chan]) {
-                // These are detected amplitudes, not complex visibilities. Interpolating
-                // the latter before taking their norm would mix fringe phase into intensity.
-                dedispersed_heatmap[row][chan] = Complex::new(amp as f32, 0.0);
-                sum += amp;
-            } else {
-                complete = false;
-            }
-        }
-        // Use the same full band at every valid time. Partial-band samples are missing,
-        // never zero-filled or renormalized using a changing channel count.
-        dedispersed_time_series.push((center, if complete { sum } else { f64::NAN }));
-        dedispersed_weights.push(if complete { pp_durations[row] } else { 0.0 });
-    }
+    let dedispersed_time_series = dedisperse_amplitudes(
+        &band.channels,
+        &delays,
+        &band.gaps_after,
+        |row, channel, amp| dedispersed_heatmap[row][channel] = Complex::new(amp as f32, 0.0),
+    );
+    let dedispersed_weights: Vec<_> = dedispersed_time_series
+        .iter()
+        .zip(&band.weights)
+        .map(|(&(_, amp), &weight)| if amp.is_finite() { weight } else { 0.0 })
+        .collect();
     if !dedispersed_weights.iter().any(|w| *w > 0.0) {
         return Err(anyhow!("no full-band samples remain after dedispersion"));
     }
     let raw_phase_heatmap = build_phase_aligned_heatmap(
         &spectra_heatmap,
         &centers,
-        &pp_durations,
+        &band.weights,
         cli.bins,
         cli.period,
     );
@@ -340,20 +490,19 @@ fn build_dedispersed_series(
     );
     let raw_spectrum = freq_axis_mhz
         .iter()
-        .enumerate()
-        .map(|(chan, &freq)| {
-            (
-                freq,
-                if raw_weights[chan] > 0.0 {
-                    raw_sums[chan] / raw_weights[chan]
-                } else {
-                    f64::NAN
-                },
-            )
+        .zip(&band.channels)
+        .map(|(&freq, series)| {
+            let (sum, weight) = series
+                .iter()
+                .zip(&band.weights)
+                .filter(|(&(_, amp), _)| amp.is_finite())
+                .fold((0.0, 0.0), |(sum, total), (&(_, amp), &w)| {
+                    (sum + amp * w, total + w)
+                });
+            (freq, sum / weight)
         })
         .collect();
     Ok(DedispersionOutputs {
-        integrated_time_series: dedispersed_time_series.clone(),
         dedispersed_time_series,
         dedispersed_weights,
         raw_spectrum,
@@ -361,9 +510,10 @@ fn build_dedispersed_series(
         dedispersed_heatmap,
         raw_phase_heatmap,
         dedispersed_phase_heatmap,
-        total_integration: elapsed,
-        pp_elapsed,
-        pp_durations,
+        total_integration: band.weights.iter().sum(),
+        observation_span: sectors.last().unwrap().end_s - sectors[0].start_s,
+        pp_centers: centers,
+        pp_durations: band.weights.clone(),
         dm_delay_min: cli
             .dm
             .map(|_| delays.iter().copied().fold(f64::INFINITY, f64::min)),
@@ -373,31 +523,28 @@ fn build_dedispersed_series(
     })
 }
 
-fn compute_dispersion_delays(freq_axis_mhz: &[f64], ref_freq_mhz: f64, dm: f64) -> Vec<f64> {
-    dispersion_delays(freq_axis_mhz, ref_freq_mhz, dm)
-}
-
 fn build_phase_aligned_heatmap(
-    heatmap: &[Vec<Complex<f32>>],
+    heatmap: &[impl AsRef<[Complex<f32>]>],
     centers: &[f64],
     durations: &[f64],
     bins: usize,
     period: f64,
 ) -> Vec<Vec<Complex<f32>>> {
     if heatmap.is_empty()
-        || heatmap[0].is_empty()
+        || heatmap[0].as_ref().is_empty()
         || bins == 0
         || period <= 0.0
         || centers.is_empty()
     {
         return Vec::new();
     }
-    let channels = heatmap[0].len();
+    let channels = heatmap[0].as_ref().len();
     let mut accum = vec![vec![0.0f64; channels]; bins];
     let mut weights = vec![vec![0.0f64; channels]; bins];
     let t0 = centers[0];
 
     for (row_idx, row) in heatmap.iter().enumerate() {
+        let row = row.as_ref();
         if row.len() != channels {
             continue;
         }
@@ -492,11 +639,24 @@ fn accumulate_phase_series(
 }
 
 #[derive(Debug)]
-struct GatingResult {
+pub(crate) struct GatingResult {
     on_bins: Vec<usize>,
     off_bins: Vec<usize>,
     peak_phase: f64,
-    snr: f64,
+    pub(crate) snr: f64,
+}
+
+impl GatingResult {
+    pub(crate) fn bin_labels(&self, bins: usize) -> Vec<Option<usize>> {
+        let mut labels = vec![None; bins];
+        for &bin in &self.off_bins {
+            labels[bin] = Some(0);
+        }
+        for &bin in &self.on_bins {
+            labels[bin] = Some(1);
+        }
+        labels
+    }
 }
 
 struct GatedAggregation {
@@ -516,7 +676,7 @@ struct GatedAggregation {
     diff_time_series: Vec<(f64, f64)>,
 }
 
-fn determine_gating(profile: &[(f64, f64)], on_duty: f64) -> GatingResult {
+pub(crate) fn determine_gating(profile: &[(f64, f64)], on_duty: f64) -> GatingResult {
     if profile.is_empty() || on_duty <= 0.0 {
         return GatingResult {
             on_bins: Vec::new(),
@@ -617,8 +777,10 @@ fn compute_gated_aggregation(
     gating: &GatingResult,
     freq_axis_mhz: &[f64],
     period: f64,
-    bins: usize,
+    folded: &[(f64, f64)],
+    full_output: bool,
 ) -> Option<GatedAggregation> {
+    let bins = folded.len();
     if bins == 0
         || period <= 0.0
         || freq_axis_mhz.is_empty()
@@ -653,15 +815,7 @@ fn compute_gated_aggregation(
         return None;
     }
 
-    let mut bin_assignments = Vec::with_capacity(sectors);
-    let first_center = dedispersed.pp_elapsed.first().copied().unwrap_or(0.0)
-        + dedispersed.pp_durations.first().copied().unwrap_or(0.0) / 2.0;
-    for (idx, elapsed) in dedispersed.pp_elapsed.iter().enumerate() {
-        let duration = dedispersed.pp_durations.get(idx).copied().unwrap_or(0.0);
-        let center = elapsed + duration / 2.0;
-        let bin = phase_bin(center, first_center, period, bins);
-        bin_assignments.push((center, bin));
-    }
+    let first_center = dedispersed.pp_centers[0];
 
     let mut on_weight = 0.0f64;
     let mut off_weight = 0.0f64;
@@ -671,43 +825,31 @@ fn compute_gated_aggregation(
     let mut off_weight_square = 0.0f64;
     let mut on_spectrum_sum = vec![0.0f64; channels];
     let mut off_spectrum_sum = vec![0.0f64; channels];
-    let mut off_channel_sums = vec![0.0f64; channels];
-    let mut off_channel_weights = vec![0.0f64; channels];
-    let mut time_series = Vec::with_capacity(sectors);
+    let mut time_series = Vec::new();
+    if full_output {
+        time_series.reserve(sectors);
+    }
 
     for (sector_idx, row) in dedispersed.dedispersed_heatmap.iter().enumerate() {
-        let duration = dedispersed
-            .pp_durations
-            .get(sector_idx)
-            .copied()
-            .unwrap_or(0.0)
-            .max(0.0);
         let weight = dedispersed.dedispersed_weights[sector_idx];
         if weight <= 0.0 {
             continue;
         }
-        let (center, bin) = bin_assignments.get(sector_idx).copied().unwrap_or((0.0, 0));
+        let center = dedispersed.pp_centers[sector_idx];
+        let bin = phase_bin(center, first_center, period, bins);
         let is_on = on_mask[bin];
 
-        let avg_amp = if duration > 0.0 {
-            dedispersed
-                .dedispersed_time_series
-                .get(sector_idx)
-                .map(|(_, amp)| *amp)
-                .unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        time_series.push((center, avg_amp, is_on));
+        let avg_amp = dedispersed.dedispersed_time_series[sector_idx].1;
+        if full_output {
+            time_series.push((center, avg_amp, is_on));
+        }
 
         for (chan_idx, value) in row.iter().enumerate() {
-            let amp = value.norm() as f64;
+            let amp = value.re as f64;
             if is_on {
                 on_spectrum_sum[chan_idx] += amp * weight;
             } else {
                 off_spectrum_sum[chan_idx] += amp * weight;
-                off_channel_sums[chan_idx] += amp * weight;
-                off_channel_weights[chan_idx] += weight;
             }
         }
 
@@ -780,75 +922,28 @@ fn compute_gated_aggregation(
         .map(|((freq, on_amp), (_, off_amp))| (*freq, on_amp - off_amp))
         .collect();
 
-    // Build on-pulse means per phase bin for S/N estimation
-    let mut gated_bin_sums = vec![0.0f64; bins];
-    let mut gated_bin_weights = vec![0.0f64; bins];
-    let base_time = first_center;
-    for &(center, avg_amp, is_on) in &time_series {
-        if !is_on {
-            continue;
-        }
-        let idx = dedispersed
-            .dedispersed_time_series
-            .partition_point(|&(t, _)| t < center);
-        let duration = dedispersed.dedispersed_weights[idx];
-        if duration <= 0.0 {
-            continue;
-        }
-        let bin = phase_bin(center, base_time, period, bins);
-        gated_bin_sums[bin] += avg_amp * duration;
-        gated_bin_weights[bin] += duration;
-    }
-    let mut gated_bin_means = vec![0.0f64; bins];
-    for idx in 0..bins {
-        let w = gated_bin_weights[idx];
-        if w > 0.0 {
-            gated_bin_means[idx] = gated_bin_sums[idx] / w;
-        }
-    }
-
-    let mut off_channel_means = vec![0.0f64; channels];
-    for idx in 0..channels {
-        let w = off_channel_weights[idx];
-        if w > 0.0 {
-            off_channel_means[idx] = off_channel_sums[idx] / w;
-        }
-    }
-
-    let gated_profile: Vec<(f64, f64)> = (0..bins)
-        .map(|idx| {
-            let phase = (idx as f64 + 0.5) / bins as f64;
-            let value = if gated_bin_weights[idx] > 0.0 {
-                gated_bin_means[idx] - off_mean
-            } else {
-                f64::NAN
-            };
-            (phase, value)
-        })
+    let gated_profile = folded
+        .iter()
+        .zip(&on_mask)
+        .map(|(&(phase, amp), &on)| (phase, if on { amp - off_mean } else { f64::NAN }))
         .collect();
 
-    let mut diff_time_series = Vec::with_capacity(sectors);
-    for (sector_idx, row) in dedispersed.dedispersed_heatmap.iter().enumerate() {
-        if dedispersed.dedispersed_weights[sector_idx] <= 0.0 {
-            continue;
+    let mut diff_time_series = Vec::new();
+    if full_output {
+        diff_time_series.reserve(time_series.len());
+        for (sector_idx, row) in dedispersed.dedispersed_heatmap.iter().enumerate() {
+            if dedispersed.dedispersed_weights[sector_idx] > 0.0 {
+                let difference = row
+                    .iter()
+                    .zip(&off_spectrum)
+                    .map(|(sample, &(_, off_amp))| f64::from(sample.re) - off_amp)
+                    .sum();
+                diff_time_series.push((dedispersed.pp_centers[sector_idx], difference));
+            }
         }
-        let (center, _) = bin_assignments[sector_idx];
-        let diff_sum = row
-            .iter()
-            .enumerate()
-            .map(|(chan, value)| value.norm() as f64 - off_channel_means[chan])
-            .sum();
-        diff_time_series.push((center, diff_sum));
     }
     // Profile S/N uses profile-bin noise, rather than the largest individual
     // time sample divided by time-domain noise.
-    let folded = fold_profile(
-        &dedispersed.dedispersed_time_series,
-        &dedispersed.dedispersed_weights,
-        period,
-        bins,
-    )
-    .ok()?;
     let off_values: Vec<_> = gating
         .off_bins
         .iter()
@@ -895,73 +990,105 @@ struct GatedVisibility {
 }
 
 fn compute_gated_visibilities(
-    data: &DedispersionOutputs,
+    sectors: &[SectorData],
     gating: &GatingResult,
     frequencies: &[f64],
     cli: &KnownArgs,
+    window: (f64, f64),
 ) -> Vec<GatedVisibility> {
-    let centers: Vec<_> = data
-        .pp_elapsed
-        .iter()
-        .zip(&data.pp_durations)
-        .map(|(t, d)| t + d / 2.0)
-        .collect();
-    let valid: Vec<_> = centers
-        .iter()
-        .zip(&data.dedispersed_weights)
-        .filter_map(|(&t, &w)| (w > 0.0).then_some(t))
-        .collect();
-    if valid.is_empty() || gating.on_bins.is_empty() || gating.off_bins.is_empty() {
+    if gating.on_bins.is_empty() || gating.off_bins.is_empty() {
         return Vec::new();
     }
-    let delays = compute_dispersion_delays(frequencies, frequencies[0], cli.dm.unwrap_or(0.0));
+    let delays = dispersion_delays(frequencies, frequencies[0], cli.dm.unwrap_or(0.0));
+    let channels = (0..frequencies.len()).collect::<Vec<_>>();
+    let labels = gating.bin_labels(cli.bins);
+    let gate = VisibilityGate {
+        period: cli.period,
+        origin: sectors[0].center_s(),
+        labels: &labels,
+        delays: &delays,
+        reference_window: window,
+    };
+    let sums = gate.accumulate(sectors, &channels);
     frequencies
         .iter()
-        .enumerate()
-        .map(|(chan, &frequency_mhz)| {
-            let mut on = Complex::new(0.0, 0.0);
-            let mut off = on;
-            let mut on_weight = 0.0;
-            let mut off_weight = 0.0;
-            for (row, &center) in centers.iter().enumerate() {
-                // Shift the gate, not the complex samples: raw fringe phase is preserved.
-                let reference_time = center + delays[chan];
-                if reference_time < valid[0] || reference_time > *valid.last().unwrap() {
-                    continue;
-                }
-                let bin = phase_bin(reference_time, centers[0], cli.period, cli.bins);
-                let value = data.spectra_heatmap[row][chan];
-                if !value.re.is_finite() || !value.im.is_finite() {
-                    continue;
-                }
-                let value = Complex::new(value.re as f64, value.im as f64);
-                let weight = data.pp_durations[row];
-                if gating.on_bins.contains(&bin) {
-                    on += value * weight;
-                    on_weight += weight;
-                } else if gating.off_bins.contains(&bin) {
-                    off += value * weight;
-                    off_weight += weight;
-                }
-            }
-            let missing = Complex::new(f64::NAN, f64::NAN);
-            GatedVisibility {
-                frequency_mhz,
-                on: if on_weight > 0.0 {
-                    on / on_weight
-                } else {
-                    missing
-                },
-                off: if off_weight > 0.0 {
-                    off / off_weight
-                } else {
-                    missing
-                },
-                on_weight,
-                off_weight,
-            }
+        .zip(sums)
+        .map(|(&frequency_mhz, sum)| GatedVisibility {
+            frequency_mhz,
+            on: sum.mean(1),
+            off: sum.mean(0),
+            on_weight: sum.exposure[1],
+            off_weight: sum.exposure[0],
         })
         .collect()
+}
+
+pub(crate) fn valid_time_window(series: &[(f64, f64)], weights: &[f64]) -> Option<(f64, f64)> {
+    let first = weights.iter().position(|&w| w > 0.0)?;
+    let last = weights.iter().rposition(|&w| w > 0.0)?;
+    Some((series[first].0, series[last].0))
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct VisibilitySums {
+    sums: [Complex<f64>; 2],
+    pub(crate) exposure: [f64; 2],
+}
+
+impl VisibilitySums {
+    pub(crate) fn mean(&self, gate: usize) -> Complex<f64> {
+        if self.exposure[gate] > 0.0 {
+            self.sums[gate] / self.exposure[gate]
+        } else {
+            Complex::new(f64::NAN, f64::NAN)
+        }
+    }
+}
+
+pub(crate) struct VisibilityGate<'a> {
+    pub(crate) period: f64,
+    pub(crate) origin: f64,
+    pub(crate) labels: &'a [Option<usize>],
+    pub(crate) delays: &'a [f64],
+    pub(crate) reference_window: (f64, f64),
+}
+
+impl VisibilityGate<'_> {
+    pub(crate) fn accumulate(
+        &self,
+        sectors: &[SectorData],
+        channels: &[usize],
+    ) -> Vec<VisibilitySums> {
+        let mut sums = vec![VisibilitySums::default(); channels.len()];
+        let shifts: Vec<_> = channels
+            .iter()
+            .map(|&channel| {
+                let delay = self.delays[channel];
+                (channel, delay, delay / self.period)
+            })
+            .collect();
+        for sector in sectors {
+            let center = sector.center_s();
+            let weight = sector.integ_time;
+            let cycles = (center - self.origin) / self.period;
+            for (&(channel, delay, phase_shift), result) in shifts.iter().zip(&mut sums) {
+                // DM moves the gate in time. Keep the raw complex fringe phase.
+                let reference_time = center + delay;
+                if reference_time < self.reference_window.0
+                    || reference_time > self.reference_window.1
+                {
+                    continue;
+                }
+                let bin = phase_bin_from_cycles(cycles + phase_shift, self.labels.len());
+                let value = sector.spectra[channel];
+                if let Some(gate) = self.labels[bin].filter(|_| value.is_finite()) {
+                    result.sums[gate] += Complex::new(value.re as f64, value.im as f64) * weight;
+                    result.exposure[gate] += weight;
+                }
+            }
+        }
+        sums
+    }
 }
 
 fn write_gated_visibilities(path: &Path, values: &[GatedVisibility]) -> Result<()> {
@@ -1001,6 +1128,7 @@ fn write_outputs(
     gating: &GatingResult,
     gated: Option<&GatedAggregation>,
     rfi_report: &RfiCutReport,
+    visibilities: &[GatedVisibility],
 ) -> Result<()> {
     let stem_owned = output_stem(&cli.input);
     let stem = stem_owned.as_str();
@@ -1040,10 +1168,9 @@ fn write_outputs(
             dedisp_rows, dedisp_cols, raw_rows, raw_cols
         );
     }
-    let visibilities = compute_gated_visibilities(dedispersed, gating, freq_axis_mhz, cli);
     write_gated_visibilities(
         &output_dir.join(format!("{stem}_gated_visibilities.csv")),
-        &visibilities,
+        visibilities,
     )?;
     let profile_path = output_dir.join(format!("{stem}_profile.csv"));
     let mut profile_file = fs::File::create(&profile_path)
@@ -1071,19 +1198,19 @@ fn write_outputs(
     let profile_plot = output_dir.join(format!("{stem}_folded_profile.png"));
     plot_folded_profile(&profile_plot, folded, gating, cli)?;
 
-    if full_output && !dedispersed.integrated_time_series.is_empty() {
+    if full_output && !dedispersed.dedispersed_time_series.is_empty() {
         let time_series_csv = output_dir.join(format!("{stem}_dedispersed_time_series.csv"));
         let mut ts_file = fs::File::create(&time_series_csv)
             .with_context(|| format!("failed to write {time_series_csv:?}"))?;
         writeln!(ts_file, "time_s,amplitude_sum")?;
-        for (time, amp) in &dedispersed.integrated_time_series {
+        for (time, amp) in &dedispersed.dedispersed_time_series {
             writeln!(ts_file, "{time:.6},{amp:.6}")?;
         }
 
         let time_series_plot = output_dir.join(format!("{stem}_dedispersed_time_series.png"));
         plot_time_series(
             &time_series_plot,
-            &dedispersed.integrated_time_series,
+            &dedispersed.dedispersed_time_series,
             cli.period,
             "Dedispersed time series (frequency-integrated)",
             "Integrated amplitude",
@@ -1117,7 +1244,7 @@ fn write_outputs(
 
     let on_diff_heatmap = build_on_pulse_phase_difference_heatmap(
         &dedispersed.dedispersed_heatmap,
-        &dedispersed.pp_elapsed,
+        &dedispersed.pp_centers,
         &dedispersed.pp_durations,
         cli.period,
         cli.bins,
@@ -1295,15 +1422,13 @@ fn write_outputs(
     } else {
         0.0
     };
-    if let (Some(&last_start), Some(&last_dur)) = (
-        dedispersed.pp_elapsed.last(),
-        dedispersed.pp_durations.last(),
-    ) {
-        writeln!(
-            summary_file,
-            "observation span [s] : {:.6}",
-            last_start + last_dur
-        )?;
+    writeln!(
+        summary_file,
+        "observation span [s] : {:.6}",
+        dedispersed.observation_span
+    )?;
+    if let Some(cadence) = mean_cadence(&dedispersed.pp_centers) {
+        writeln!(summary_file, "mean center spacing [s]: {:.9}", cadence)?;
     }
     writeln!(summary_file, "mean effective length [s]: {:.6}", mean_eff)?;
     if let (Some(min_delay), Some(max_delay)) = (dedispersed.dm_delay_min, dedispersed.dm_delay_max)
@@ -1401,6 +1526,14 @@ fn write_outputs(
         "dedispersed heatmap size: {} rows x {} channels",
         dedisp_rows, dedisp_cols
     )?;
+    writeln!(summary_file, "\nCalculation assumptions")?;
+    writeln!(summary_file, "A constant observation-frame period is folded at sector midpoints using effective exposure weights.")?;
+    writeln!(summary_file, "The first selected sector midpoint sets the phase origin. The lowest channel is the DM reference.")?;
+    writeln!(summary_file, "Linear interpolation operates on detected amplitudes. Within-sector and within-channel smearing limit time resolution.")?;
+    writeln!(
+        summary_file,
+        "Complex gate means preserve the input fringe phase and amplitude scale."
+    )?;
 
     Ok(())
 }
@@ -1472,7 +1605,7 @@ fn print_summary(
         "Sectors (PP)     : {}",
         dedispersed.dedispersed_time_series.len()
     );
-    println!("Observation time : {:.6} s", dedispersed.total_integration);
+    println!("Effective exposure: {:.6} s", dedispersed.total_integration);
     println!("Channels         : {}", dedispersed.raw_spectrum.len());
     println!(
         "RFI masked ch     : {} / {}",
@@ -1496,11 +1629,9 @@ fn print_summary(
     } else {
         println!("DM [pc cm^-3]    : (not applied)");
     }
-    if let (Some(&last_start), Some(&last_dur)) = (
-        dedispersed.pp_elapsed.last(),
-        dedispersed.pp_durations.last(),
-    ) {
-        println!("Time span        : {:.6} s", last_start + last_dur);
+    println!("Time span        : {:.6} s", dedispersed.observation_span);
+    if let Some(cadence) = mean_cadence(&dedispersed.pp_centers) {
+        println!("Mean PP spacing  : {:.9} s", cadence);
     }
     if !dedispersed.pp_durations.is_empty() {
         let mean_eff = dedispersed.total_integration / dedispersed.pp_durations.len() as f64;
@@ -1648,7 +1779,7 @@ fn plot_folded_profile(
     let x_range = (x_max - x_min).abs().max(1e-9);
     let y_range = (y_max - y_min).abs().max(1e-9);
 
-    let root = BitMapBackend::new(output_path, (850, 550)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (850, 550)).into_drawing_area();
     root.fill(&WHITE)?;
     let mut chart = ChartBuilder::on(&root)
         .margin(20)
@@ -1737,7 +1868,7 @@ fn plot_gated_profile(
     let x_range = (x_max - x_min).abs().max(1e-9);
     let y_range = (y_max - y_min).abs().max(1e-9);
 
-    let root = BitMapBackend::new(output_path, (850, 550)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (850, 550)).into_drawing_area();
     root.fill(&WHITE)?;
     let mut chart = ChartBuilder::on(&root)
         .margin(20)
@@ -1841,7 +1972,7 @@ fn plot_time_series(
     let x_range = (x_max - x_min).abs().max(1e-9);
     let y_range = (y_max - y_min).abs().max(1e-9);
 
-    let root = BitMapBackend::new(output_path, (850, 550)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (850, 550)).into_drawing_area();
     root.fill(&WHITE)?;
     let mut chart = ChartBuilder::on(&root)
         .margin(20)
@@ -1959,7 +2090,7 @@ fn plot_gated_spectrum(
     }
     let y_range = (y_max - y_min).abs().max(1e-9);
 
-    let root = BitMapBackend::new(output_path, (850, 550)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (850, 550)).into_drawing_area();
     root.fill(&WHITE)?;
     let mut chart = ChartBuilder::on(&root)
         .margin(20)
@@ -2040,7 +2171,7 @@ fn plot_gated_time_series(output_path: &Path, data: &[(f64, f64, bool)]) -> Resu
     }
     let y_range = (y_max - y_min).abs().max(1e-9);
 
-    let root = BitMapBackend::new(output_path, (850, 550)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (850, 550)).into_drawing_area();
     root.fill(&WHITE)?;
     let mut chart = ChartBuilder::on(&root)
         .margin(20)
@@ -2129,7 +2260,7 @@ fn plot_gated_time_series(output_path: &Path, data: &[(f64, f64, bool)]) -> Resu
 }
 
 fn heatmap_difference_stats(
-    raw: &[Vec<Complex<f32>>],
+    raw: &[&[Complex<f32>]],
     dedispersed: &[Vec<Complex<f32>>],
 ) -> (f64, f64) {
     let mut max_diff = 0.0f64;
@@ -2167,22 +2298,18 @@ fn plot_phase_aligned_heatmap(
 
     let bins = heatmap.len();
     let channels = heatmap[0].len();
-    if bins == 0 || channels == 0 {
-        return Ok(());
+    if heatmap.iter().any(|row| row.len() != channels) {
+        return Err(anyhow!(
+            "Phase-aligned heatmap rows have different channel counts"
+        ));
     }
 
-    let mut amplitudes = vec![vec![f32::NAN; channels]; bins];
     let mut min_amp = f32::MAX;
     let mut max_amp = f32::MIN;
-    for (bin_idx, row) in heatmap.iter().enumerate() {
-        for chan_idx in 0..channels {
-            let amp = row[chan_idx].re;
-            if !amp.is_finite() {
-                continue;
-            }
-            amplitudes[bin_idx][chan_idx] = amp;
-            min_amp = min_amp.min(amp);
-            max_amp = max_amp.max(amp);
+    for cell in heatmap.iter().flatten() {
+        if cell.re.is_finite() {
+            min_amp = min_amp.min(cell.re);
+            max_amp = max_amp.max(cell.re);
         }
     }
     if min_amp == f32::MAX || max_amp == f32::MIN || !min_amp.is_finite() || !max_amp.is_finite() {
@@ -2221,12 +2348,7 @@ fn plot_phase_aligned_heatmap(
     let last_edge = freq_edges.last().copied().unwrap_or(0.0);
 
     let phase_step = 360.0 / bins as f64;
-    let mut phase_edges = Vec::with_capacity(bins + 1);
-    for bin_idx in 0..=bins {
-        phase_edges.push(bin_idx as f64 * phase_step);
-    }
-
-    let root = BitMapBackend::new(output_path, (850, 550)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (850, 550)).into_drawing_area();
     root.fill(&WHITE)?;
 
     let freq_min = 0.0;
@@ -2252,23 +2374,25 @@ fn plot_phase_aligned_heatmap(
         .light_line_style(TRANSPARENT)
         .draw()?;
 
-    for bin_idx in 0..bins {
-        let phase_low = phase_edges[bin_idx];
-        let phase_high = phase_edges[bin_idx + 1];
-        for chan_idx in 0..channels {
-            let freq_low = freq_edges[chan_idx];
-            let freq_high = freq_edges[chan_idx + 1];
-            let amp = amplitudes[bin_idx][chan_idx];
-            if !amp.is_finite() {
-                continue;
-            }
-            let norm = ((amp - min_amp) / (max_amp - min_amp)).clamp(0.0, 1.0);
-            let color = ViridisRGB.get_color(norm as f64);
-            chart.draw_series(std::iter::once(Rectangle::new(
-                [(freq_low, phase_low), (freq_high, phase_high)],
-                color.filled(),
-            )))?;
-        }
+    for (bin_idx, row) in heatmap.iter().enumerate() {
+        let phase_low = bin_idx as f64 * phase_step;
+        let phase_high = (bin_idx + 1) as f64 * phase_step;
+        chart.draw_series(
+            row.iter()
+                .zip(freq_edges.windows(2))
+                .filter_map(|(cell, edges)| {
+                    let amp = cell.re;
+                    if !amp.is_finite() {
+                        return None;
+                    }
+                    let norm = ((amp - min_amp) / (max_amp - min_amp)).clamp(0.0, 1.0);
+                    let color = ViridisRGB.get_color(norm as f64);
+                    Some(Rectangle::new(
+                        [(edges[0], phase_low), (edges[1], phase_high)],
+                        color.filled(),
+                    ))
+                }),
+        )?;
     }
 
     root.present()?;
@@ -2278,7 +2402,7 @@ fn plot_phase_aligned_heatmap(
 
 fn build_on_pulse_phase_difference_heatmap(
     dedispersed_heatmap: &[Vec<Complex<f32>>],
-    pp_elapsed: &[f64],
+    centers: &[f64],
     pp_durations: &[f64],
     period: f64,
     bins: usize,
@@ -2295,17 +2419,7 @@ fn build_on_pulse_phase_difference_heatmap(
 
     let sectors = dedispersed_heatmap.len();
     let channels = dedispersed_heatmap[0].len();
-    if pp_elapsed.len() != sectors || pp_durations.len() != sectors {
-        return Vec::new();
-    }
-
-    let mut centers = Vec::with_capacity(sectors);
-    for idx in 0..sectors {
-        let start = pp_elapsed.get(idx).copied().unwrap_or(0.0);
-        let duration = pp_durations.get(idx).copied().unwrap_or(0.0);
-        centers.push(start + duration / 2.0);
-    }
-    if centers.is_empty() {
+    if centers.len() != sectors || pp_durations.len() != sectors {
         return Vec::new();
     }
 
@@ -2381,9 +2495,32 @@ fn build_on_pulse_phase_difference_heatmap(
     result
 }
 
+fn mean_cadence(centers: &[f64]) -> Option<f64> {
+    (centers.len() > 1)
+        .then(|| (centers[centers.len() - 1] - centers[0]) / (centers.len() - 1) as f64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sector(start_s: f64, integ_time: f64, spectra: Vec<Complex<f32>>) -> SectorData {
+        SectorData {
+            start_s,
+            end_s: start_s + integ_time,
+            integ_time,
+            spectra,
+        }
+    }
+
+    fn dedisperse<'a>(
+        sectors: &'a [SectorData],
+        frequencies: &[f64],
+        args: &KnownArgs,
+    ) -> DedispersionOutputs<'a> {
+        let band = DetectedBand::new(sectors, frequencies.len());
+        build_dedispersed_series(sectors, frequencies, args, &band).unwrap()
+    }
 
     fn test_args(dm: Option<f64>, period: f64, bins: usize) -> KnownArgs {
         KnownArgs {
@@ -2409,11 +2546,13 @@ mod tests {
             ..CorHeader::default()
         };
         let mut bytes = vec![0u8; 256 + 128 + 16];
+        bytes[256 + 12..256 + 16].copy_from_slice(&15_625_000u32.to_le_bytes());
         bytes[256 + 112..256 + 116].copy_from_slice(&0.0105f32.to_le_bytes());
         bytes[256 + 128..256 + 132].copy_from_slice(&f32::NAN.to_le_bytes());
         let sectors =
             load_sectors_with_limits(&mut Cursor::new(bytes.as_slice()), &header, 0, 0).unwrap();
         assert_eq!(sectors[0].integ_time, 0.0105f32 as f64);
+        assert_eq!(sectors[0].center_s(), 0.015625 / 2.0);
         assert!(sectors[0].spectra[0].re.is_nan());
         bytes[256 + 112..256 + 116].copy_from_slice(&0.0f32.to_le_bytes());
         assert!(
@@ -2424,18 +2563,14 @@ mod tests {
     #[test]
     fn dedispersion_aligns_early_high_frequency_pulse_to_low_frequency_reference() {
         let mut sectors: Vec<_> = (0..4)
-            .map(|_| SectorData {
-                integ_time: 1.0,
-                spectra: vec![Complex::new(0.0, 0.0); 2],
-            })
+            .map(|i| sector(i as f64, 1.0, vec![Complex::new(0.0, 0.0); 2]))
             .collect();
         sectors[1].spectra[1] = Complex::new(1.0, 0.0);
         sectors[2].spectra[0] = Complex::new(1.0, 0.0);
         let dm = 1.0 / (4.148_808e3 * (100.0f64.powi(-2) - 200.0f64.powi(-2)));
-        let out = build_dedispersed_series(&sectors, &[100.0, 200.0], &test_args(Some(dm), 4.0, 4))
-            .unwrap();
-        assert!((out.integrated_time_series[2].1 - 2.0).abs() < 1e-6);
-        assert!(!out.integrated_time_series[0].1.is_finite());
+        let out = dedisperse(&sectors, &[100.0, 200.0], &test_args(Some(dm), 4.0, 4));
+        assert!((out.dedispersed_time_series[2].1 - 2.0).abs() < 1e-6);
+        assert!(!out.dedispersed_time_series[0].1.is_finite());
         assert_eq!(out.dedispersed_weights[0], 0.0);
     }
 
@@ -2443,32 +2578,23 @@ mod tests {
     fn zero_dm_is_identity_including_both_endpoints_and_single_sample() {
         for count in [1, 4] {
             let sectors: Vec<_> = (0..count)
-                .map(|_| SectorData {
-                    integ_time: 1.0,
-                    spectra: vec![Complex::new(1.0, 0.0); 2],
-                })
+                .map(|i| sector(i as f64, 1.0, vec![Complex::new(1.0, 0.0); 2]))
                 .collect();
-            let raw = build_dedispersed_series(&sectors, &[100.0, 200.0], &test_args(None, 4.0, 4))
-                .unwrap();
-            let dm0 =
-                build_dedispersed_series(&sectors, &[100.0, 200.0], &test_args(Some(0.0), 4.0, 4))
-                    .unwrap();
-            assert_eq!(raw.integrated_time_series, dm0.integrated_time_series);
-            assert!(dm0.integrated_time_series.iter().all(|p| p.1 == 2.0));
+            let raw = dedisperse(&sectors, &[100.0, 200.0], &test_args(None, 4.0, 4));
+            let dm0 = dedisperse(&sectors, &[100.0, 200.0], &test_args(Some(0.0), 4.0, 4));
+            assert_eq!(raw.dedispersed_time_series, dm0.dedispersed_time_series);
+            assert!(dm0.dedispersed_time_series.iter().all(|p| p.1 == 2.0));
             assert_eq!(raw.dedispersed_weights, dm0.dedispersed_weights);
         }
     }
 
     #[test]
     fn constant_amplitude_fold_is_independent_of_duration() {
-        let sectors: Vec<_> = [1.0, 2.0]
-            .iter()
-            .map(|&d| SectorData {
-                integ_time: d,
-                spectra: vec![Complex::new(1.0, 0.0)],
-            })
-            .collect();
-        let out = build_dedispersed_series(&sectors, &[100.0], &test_args(None, 100.0, 4)).unwrap();
+        let sectors = [
+            sector(0.0, 1.0, vec![Complex::new(1.0, 0.0)]),
+            sector(1.0, 2.0, vec![Complex::new(1.0, 0.0)]),
+        ];
+        let out = dedisperse(&sectors, &[100.0], &test_args(None, 100.0, 4));
         let folded = fold_profile(
             &out.dedispersed_time_series,
             &out.dedispersed_weights,
@@ -2496,43 +2622,37 @@ mod tests {
     #[test]
     fn phase_reversal_does_not_attenuate_detected_amplitude() {
         let sectors = vec![
-            SectorData {
-                integ_time: 1.0,
-                spectra: vec![Complex::new(1.0, 0.0); 2],
-            },
-            SectorData {
-                integ_time: 1.0,
-                spectra: vec![Complex::new(-1.0, 0.0); 2],
-            },
-            SectorData {
-                integ_time: 1.0,
-                spectra: vec![Complex::new(1.0, 0.0); 2],
-            },
+            sector(0.0, 1.0, vec![Complex::new(1.0, 0.0); 2]),
+            sector(1.0, 1.0, vec![Complex::new(-1.0, 0.0); 2]),
+            sector(2.0, 1.0, vec![Complex::new(1.0, 0.0); 2]),
         ];
         let dm = 0.5 / (4.148_808e3 * (100.0f64.powi(-2) - 200.0f64.powi(-2)));
-        let out = build_dedispersed_series(&sectors, &[100.0, 200.0], &test_args(Some(dm), 3.0, 4))
-            .unwrap();
-        assert_eq!(out.integrated_time_series[1].1, 2.0);
+        let out = dedisperse(&sectors, &[100.0, 200.0], &test_args(Some(dm), 3.0, 4));
+        assert_eq!(out.dedispersed_time_series[1].1, 2.0);
     }
 
     #[test]
     fn gated_aggregation_ignores_partial_band_and_preserves_amplitude_scale() {
         let sectors: Vec<_> = (0..7)
-            .map(|_| SectorData {
-                integ_time: 1.0,
-                spectra: vec![Complex::new(1.0, 0.0); 2],
-            })
+            .map(|i| sector(i as f64, 1.0, vec![Complex::new(1.0, 0.0); 2]))
             .collect();
         let dm = 0.5 / (4.148_808e3 * (100.0f64.powi(-2) - 200.0f64.powi(-2)));
-        let out = build_dedispersed_series(&sectors, &[100.0, 200.0], &test_args(Some(dm), 3.0, 3))
-            .unwrap();
+        let out = dedisperse(&sectors, &[100.0, 200.0], &test_args(Some(dm), 3.0, 3));
         let gate = GatingResult {
             on_bins: vec![0],
             off_bins: vec![1, 2],
             peak_phase: 0.0,
             snr: 0.0,
         };
-        let agg = compute_gated_aggregation(&out, &gate, &[100.0, 200.0], 3.0, 3).unwrap();
+        let folded = fold_profile(
+            &out.dedispersed_time_series,
+            &out.dedispersed_weights,
+            3.0,
+            3,
+        )
+        .unwrap();
+        let agg =
+            compute_gated_aggregation(&out, &gate, &[100.0, 200.0], 3.0, &folded, false).unwrap();
         assert_eq!(agg.on_mean, 2.0);
         assert_eq!(agg.off_mean, 2.0);
         assert!(agg.diff_spectrum.iter().all(|p| p.1 == 0.0));
@@ -2542,24 +2662,29 @@ mod tests {
     #[test]
     fn complex_gating_preserves_phase_and_uses_channel_dispersion_time() {
         let sectors: Vec<_> = (0..6)
-            .map(|i| SectorData {
-                integ_time: 1.0,
-                spectra: vec![
-                    Complex::new(0.0, if i % 3 == 0 { 3.0 } else { 1.0 }),
-                    Complex::new(0.0, if i % 3 == 2 { 3.0 } else { 1.0 }),
-                ],
+            .map(|i| {
+                sector(
+                    i as f64,
+                    1.0,
+                    vec![
+                        Complex::new(0.0, if i % 3 == 0 { 3.0 } else { 1.0 }),
+                        Complex::new(0.0, if i % 3 == 2 { 3.0 } else { 1.0 }),
+                    ],
+                )
             })
             .collect();
         let dm = 1.0 / (4.148_808e3 * (100.0f64.powi(-2) - 200.0f64.powi(-2)));
         let cli = test_args(Some(dm), 3.0, 3);
-        let out = build_dedispersed_series(&sectors, &[100.0, 200.0], &cli).unwrap();
+        let out = dedisperse(&sectors, &[100.0, 200.0], &cli);
         let gate = GatingResult {
             on_bins: vec![0],
             off_bins: vec![1, 2],
             peak_phase: 0.0,
             snr: 0.0,
         };
-        let vis = compute_gated_visibilities(&out, &gate, &[100.0, 200.0], &cli);
+        let window =
+            valid_time_window(&out.dedispersed_time_series, &out.dedispersed_weights).unwrap();
+        let vis = compute_gated_visibilities(&sectors, &gate, &[100.0, 200.0], &cli, window);
         for v in vis {
             assert_eq!(v.on, Complex::new(0.0, 3.0));
             assert_eq!(v.off, Complex::new(0.0, 1.0));
@@ -2609,9 +2734,10 @@ mod tests {
     #[test]
     fn apply_rfi_cut_masks_narrowband_spike_channel() {
         let mut sectors = vec![
-            SectorData {
-                integ_time: 1.0,
-                spectra: vec![
+            sector(
+                0.0,
+                1.0,
+                vec![
                     Complex::new(1.0, 0.0),
                     Complex::new(1.0, 0.0),
                     Complex::new(25.0, 0.0),
@@ -2619,10 +2745,11 @@ mod tests {
                     Complex::new(1.0, 0.0),
                     Complex::new(1.0, 0.0),
                 ],
-            },
-            SectorData {
-                integ_time: 1.0,
-                spectra: vec![
+            ),
+            sector(
+                1.0,
+                1.0,
+                vec![
                     Complex::new(1.0, 0.0),
                     Complex::new(1.1, 0.0),
                     Complex::new(24.0, 0.0),
@@ -2630,7 +2757,7 @@ mod tests {
                     Complex::new(1.0, 0.0),
                     Complex::new(1.0, 0.0),
                 ],
-            },
+            ),
         ];
 
         let report = apply_rfi_cut_to_sectors(&mut sectors);

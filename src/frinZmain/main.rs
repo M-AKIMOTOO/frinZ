@@ -110,6 +110,10 @@ Special modes:
   --folding ...             fold complex visibilities by pulse/spin ephemeris
   --multi-sideband ...      combine C-band and X-band sideband fringe products
   --in-beam                 run standard in-beam VLBI delay/rate workflow
+  --measure-point L M       local point fit in mas with --imaging, --frmap [lag:N] or --in-beam
+  --reference-cor FILE      simultaneous phase and amplitude reference for the fit (required for in-beam)
+  --point-channel N         fit a single native channel (default all except DC)
+  --point-blocks N          time blocks for jackknife uncertainties (default 12)
 
 Other:
   --cpu N                   number of CPU threads for deep/peak/coherent search; 0=auto
@@ -377,6 +381,40 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     apply_runtime_defaults(&mut args, iter_explicit, rate_padding_explicit);
     args.validate_runtime()?;
+    if !args.measure_point.is_empty() {
+        for id in &command_line_ids {
+            if !matches!(
+                id.as_str(),
+                "input"
+                    | "imaging"
+                    | "fringe_rate_map"
+                    | "in_beam"
+                    | "measure_point"
+                    | "point_channel"
+                    | "reference_cor"
+                    | "point_blocks"
+                    | "skip"
+                    | "length"
+                    | "loop_"
+                    | "rfi"
+                    | "flagging"
+                    | "bandpass"
+                    | "cpu"
+                    | "contamination_subtract"
+                    | "delay_correct"
+                    | "rate_correct"
+                    | "acel_correct"
+                    | "jerk_correct"
+                    | "snap_correct"
+            ) {
+                return Err(format!(
+                    "--{} is incompatible with --measure-point",
+                    id.trim_end_matches('_').replace('_', "-")
+                )
+                .into());
+            }
+        }
+    }
 
     if args.mkcor {
         return run_mkcor(&args);
@@ -639,6 +677,10 @@ fn run() -> Result<(), Box<dyn Error>> {
                 exit(1);
             }
         }
+    }
+
+    if !args.measure_point.is_empty() {
+        return frinZ::measurement::run(&args, &time_flag_ranges, &pp_flag_ranges);
     }
 
     if !args.folding.is_empty() {

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import struct
 import subprocess
@@ -300,8 +301,10 @@ def make_plots(rows, out, widths):
             ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=4, maxticks=8))
             ax.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M', tz=timezone.utc))
     fig.suptitle('Independent single-baseline measurements; error bars: statistical noise only', fontsize=11)
-    fig.savefig(out/'independent_measurements.png', dpi=200)
+    png_options = {} if os.getenv("FRINZ_PNG_MODE") == "legacy" else {"compress_level": 1}
+    fig.savefig(out/'independent_measurements.png', dpi=200, pil_kwargs=png_options)
     fig.savefig(out/'independent_measurements.svg')
+    plt.close(fig)
     fig2, panels = plt.subplots(1, len(widths), figsize=(6*len(widths), 3), squeeze=False,
                                constrained_layout=True)
     for col, width in enumerate(widths):
@@ -316,8 +319,9 @@ def make_plots(rows, out, widths):
         ax.xaxis.set_major_formatter(mdates.DateFormatter('%H:%M', tz=timezone.utc))
         ax.grid(alpha=.2)
         ax.legend(frameon=False)
-    fig2.savefig(out/'coherence_checks.png', dpi=200)
+    fig2.savefig(out/'coherence_checks.png', dpi=200, pil_kwargs=png_options)
     fig2.savefig(out/'coherence_checks.svg')
+    plt.close(fig2)
 
 
 def main():

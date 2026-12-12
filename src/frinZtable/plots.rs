@@ -6,7 +6,7 @@ use super::{
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use eframe::egui::{self, Color32};
 use egui_plot::{Axis, AxisHints, Legend, Line, LineStyle, MarkerShape, Placement, Plot, Points};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -120,11 +120,8 @@ pub fn first_mjd_reference(table: &Table) -> Option<f64> {
     if !has_mjd_time {
         return None;
     }
-    table
-        .rows
-        .iter()
-        .enumerate()
-        .filter_map(|(row, _)| x_value(table, row, None, None))
+    (0..table.rows.len())
+        .filter_map(x_values(table, None, None))
         .min_by(f64::total_cmp)
         .map(f64::floor)
 }
@@ -215,68 +212,80 @@ pub fn mjd_date_label(mjd: f64) -> String {
         .unwrap_or_default()
 }
 
-pub fn x_value(
+fn x_values(
     table: &Table,
-    row: usize,
     column: Option<usize>,
     reference_mjd: Option<f64>,
-) -> Option<f64> {
-    if let Some(column) = column {
-        let text = &table.rows[row][column];
-        let name = &table.columns[column].name;
-        let value = number(text).or_else(|| epoch_mjd(text));
-        return if name.eq_ignore_ascii_case("MJD")
-            || name.eq_ignore_ascii_case("Epoch")
-            || (name.eq_ignore_ascii_case("Time") && number(text).is_none())
-        {
-            value.map(|x| x - reference_mjd.unwrap_or(0.0))
-        } else {
-            value
-        };
-    }
-    let mjd_value = table
-        .column("Epoch")
-        .and_then(|c| epoch_mjd(&table.rows[row][c]))
-        .or_else(|| {
-            table
-                .column("MJD")
-                .and_then(|c| number(&table.rows[row][c]))
-        });
-    if let Some(value) = mjd_value {
-        return Some(value - reference_mjd.unwrap_or(0.0));
-    }
-    if let Some(time) = table.column("Time") {
-        let text = &table.rows[row][time];
-        if let Some(value) = epoch_mjd(text) {
-            return Some(value - reference_mjd.unwrap_or(0.0));
+) -> impl Fn(usize) -> Option<f64> + '_ {
+    let epoch = table.column("Epoch");
+    let mjd = table.column("MJD");
+    let time = table.column("Time");
+    let reference = reference_mjd.unwrap_or(0.0);
+    move |row| {
+        let fields = &table.rows[row];
+        if let Some(column) = column {
+            let text = &fields[column];
+            let name = &table.columns[column].name;
+            let numeric = number(text);
+            let value = numeric.or_else(|| epoch_mjd(text))?;
+            return if name.eq_ignore_ascii_case("MJD")
+                || name.eq_ignore_ascii_case("Epoch")
+                || (name.eq_ignore_ascii_case("Time") && numeric.is_none())
+            {
+                Some(value - reference)
+            } else {
+                Some(value)
+            };
         }
-        if let Some(value) = number(text) {
-            return Some(value);
+        let mjd_value = epoch
+            .and_then(|c| epoch_mjd(&fields[c]))
+            .or_else(|| mjd.and_then(|c| number(&fields[c])));
+        if let Some(value) = mjd_value {
+            return Some(value - reference);
         }
+        if let Some(time) = time {
+            let text = &fields[time];
+            return epoch_mjd(text)
+                .map(|v| v - reference)
+                .or_else(|| number(text));
+        }
+        (epoch.is_none() && mjd.is_none()).then_some((row + 1) as f64)
     }
-    (table.column("Epoch").is_none()
-        && table.column("MJD").is_none()
-        && table.column("Time").is_none())
-    .then_some((row + 1) as f64)
 }
 
-pub fn x_value_for_scale(table: &Table, row: usize, options: &PlotOptions) -> Option<f64> {
-    match options.x_axis_scale {
-        XAxisScale::Automatic => x_value(table, row, options.x, options.reference_mjd),
-        XAxisScale::Hours if uses_mjd_x(table, options.x) => {
-            let reference = options.reference_mjd.or_else(|| first_mjd_reference(table));
-            Some(x_value(table, row, options.x, reference)? * 24.0)
-        }
-        XAxisScale::Hours if time_column_is_seconds(table, options.x) => {
-            Some(x_value(table, row, options.x, None)? / 3600.0)
-        }
-        XAxisScale::Hours => x_value(table, row, options.x, options.reference_mjd),
-        XAxisScale::Date if uses_mjd_x(table, options.x) => x_value(table, row, options.x, None),
-        XAxisScale::Date if time_column_is_seconds(table, options.x) => Some(
-            date_origin_mjd(&options.date_origin)?
-                + x_value(table, row, options.x, None)? / 86_400.0,
+/// Resolve time units, origin and any table-wide MJD minimum once per plot.
+pub fn x_values_for_scale<'a>(
+    table: &'a Table,
+    options: &PlotOptions,
+) -> impl Fn(usize) -> Option<f64> + 'a {
+    enum Conversion {
+        Identity,
+        DaysToHours,
+        SecondsToHours,
+        SecondsToMjd(Option<f64>),
+    }
+    use Conversion::*;
+    let (reference, conversion) = match options.x_axis_scale {
+        XAxisScale::Hours if uses_mjd_x(table, options.x) => (
+            options.reference_mjd.or_else(|| first_mjd_reference(table)),
+            DaysToHours,
         ),
-        XAxisScale::Date => x_value(table, row, options.x, options.reference_mjd),
+        XAxisScale::Hours if time_column_is_seconds(table, options.x) => (None, SecondsToHours),
+        XAxisScale::Date if uses_mjd_x(table, options.x) => (None, Identity),
+        XAxisScale::Date if time_column_is_seconds(table, options.x) => {
+            (None, SecondsToMjd(date_origin_mjd(&options.date_origin)))
+        }
+        _ => (options.reference_mjd, Identity),
+    };
+    let value = x_values(table, options.x, reference);
+    move |row| {
+        let raw = value(row)?;
+        Some(match conversion {
+            Identity => raw,
+            DaysToHours => raw * 24.0,
+            SecondsToHours => raw / 3600.0,
+            SecondsToMjd(origin) => origin? + raw / 86_400.0,
+        })
     }
 }
 
@@ -330,15 +339,15 @@ mod x_axis_tests {
         .unwrap();
 
         assert_eq!(automatic_x_name(&table), "Time");
-        assert_eq!(x_value(&table, 0, None, None), Some(0.0));
-        assert_eq!(x_value(&table, 1, None, None), Some(60.0));
+        assert_eq!(x_values(&table, None, None)(0), Some(0.0));
+        assert_eq!(x_values(&table, None, None)(1), Some(60.0));
         assert_eq!(x_label(&table, None, None), "Time [s]");
 
         let options = PlotOptions {
             x_axis_scale: XAxisScale::Hours,
             ..Default::default()
         };
-        assert_eq!(x_value_for_scale(&table, 1, &options), Some(1.0 / 60.0));
+        assert_eq!(x_values_for_scale(&table, &options)(1), Some(1.0 / 60.0));
 
         let date_options = PlotOptions {
             x_axis_scale: XAxisScale::Date,
@@ -346,7 +355,7 @@ mod x_axis_tests {
             ..Default::default()
         };
         let expected = date_origin_mjd("2026-10-10").unwrap() + 60.0 / 86_400.0;
-        assert!((x_value_for_scale(&table, 1, &date_options).unwrap() - expected).abs() < 1e-10);
+        assert!((x_values_for_scale(&table, &date_options)(1).unwrap() - expected).abs() < 1e-10);
     }
 
     #[test]
@@ -368,8 +377,8 @@ mod x_axis_tests {
             ..Default::default()
         };
 
-        assert!((x_value_for_scale(&table, 1, &hours).unwrap() - 5.95).abs() < 1e-8);
-        assert!((x_value_for_scale(&table, 0, &date).unwrap() - 61323.20625).abs() < 1e-8);
+        assert!((x_values_for_scale(&table, &hours)(1).unwrap() - 5.95).abs() < 1e-8);
+        assert!((x_values_for_scale(&table, &date)(0).unwrap() - 61323.20625).abs() < 1e-8);
         assert_eq!(mjd_date_label(61323.20625), "2026-10-10 04:57");
     }
 }
@@ -447,10 +456,14 @@ pub fn show(
         }
     };
     let all_sources = table.sources();
-    let source_color =
-        |source: &str| color(all_sources.iter().position(|s| s == source).unwrap_or(0));
+    let source_index = |source: &str| {
+        all_sources
+            .binary_search_by(|s| s.as_str().cmp(source))
+            .unwrap_or(0)
+    };
+    let source_color = |source: &str| color(source_index(source));
     let source_name = |source: &str| {
-        let index = all_sources.iter().position(|s| s == source).unwrap_or(0);
+        let index = source_index(source);
         format!("{} {source}", ["●", "■", "◆", "×", "+"][index % 5])
     };
     let value_range = |column: usize, source: Option<&str>| -> Option<(f64, f64)> {
@@ -474,7 +487,8 @@ pub fn show(
         PlotMode::Series => {
             let x_label = x_label_for_options(table, options);
             let secondary_column = secondary_column(options);
-            let primary_range = value_range(options.y, options.y_source.as_deref());
+            let primary_range =
+                secondary_column.and_then(|_| value_range(options.y, options.y_source.as_deref()));
             let secondary_range = secondary_column
                 .and_then(|column| value_range(column, options.y2_source.as_deref()));
             let axis_primary_range = primary_range.or(secondary_range);
@@ -510,10 +524,12 @@ pub fn show(
             } else {
                 plot.y_axis_label(primary_label)
             };
-            let mut groups: BTreeMap<String, Vec<(usize, [f64; 2])>> = BTreeMap::new();
-            let mut secondary_groups: BTreeMap<String, Vec<[f64; 2]>> = BTreeMap::new();
+            let selected: HashSet<usize> = selected.iter().copied().collect();
+            let x_at = x_values_for_scale(table, options);
+            let mut groups: BTreeMap<&str, Vec<(usize, [f64; 2])>> = BTreeMap::new();
+            let mut secondary_groups: BTreeMap<&str, Vec<[f64; 2]>> = BTreeMap::new();
             for &r in rows {
-                let x = x_value_for_scale(table, r, options);
+                let x = x_at(r);
                 if options
                     .y_source
                     .as_deref()
@@ -522,10 +538,7 @@ pub fn show(
                     if let (Some(x), Some(y)) =
                         (x, number(&table.rows[r][options.y]).and_then(transform))
                     {
-                        groups
-                            .entry(table.source(r).into())
-                            .or_default()
-                            .push((r, [x, y]));
+                        groups.entry(table.source(r)).or_default().push((r, [x, y]));
                     }
                 }
                 if let (Some(column), Some((primary_range, secondary_range))) =
@@ -541,14 +554,10 @@ pub fn show(
                         {
                             let fraction = (value - secondary_range.0)
                                 / (secondary_range.1 - secondary_range.0);
-                            secondary_groups
-                                .entry(table.source(r).into())
-                                .or_default()
-                                .push([
-                                    x,
-                                    primary_range.0
-                                        + fraction * (primary_range.1 - primary_range.0),
-                                ]);
+                            secondary_groups.entry(table.source(r)).or_default().push([
+                                x,
+                                primary_range.0 + fraction * (primary_range.1 - primary_range.0),
+                            ]);
                         }
                     }
                 }
@@ -561,13 +570,13 @@ pub fn show(
             }
             plot.x_axis_label(x_label).show(ui, |plot_ui| {
                 for (source, mut points) in groups {
-                    let tint = source_color(&source);
+                    let tint = source_color(source);
                     points.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
                     let values: Vec<[f64; 2]> = points.iter().map(|p| p.1).collect();
                     if !values.is_empty() {
                         if options.series_style != SeriesStyle::Scatter {
                             let label = if options.series_style == SeriesStyle::Linear {
-                                source_name(&source)
+                                source_name(source)
                             } else {
                                 String::new()
                             };
@@ -579,9 +588,9 @@ pub fn show(
                             });
                         }
                         if options.series_style != SeriesStyle::Linear {
-                            let index = all_sources.iter().position(|s| s == &source).unwrap_or(0);
+                            let index = source_index(source);
                             plot_ui.points(
-                                Points::new(source_name(&source), values)
+                                Points::new(source_name(source), values)
                                     .color(tint)
                                     .shape(marker(index))
                                     .radius(3.5),
@@ -622,9 +631,9 @@ pub fn show(
                     }
                 }
                 if secondary.is_some() {
-                    for (source, points) in &secondary_groups {
+                    for (source, points) in secondary_groups {
                         let tint = source_color(source);
-                        let index = all_sources.iter().position(|s| s == source).unwrap_or(0);
+                        let index = source_index(source);
                         let source_label = format!("{} [Y₂]", source_name(source));
                         if options.series_style != SeriesStyle::Scatter {
                             let label = if options.series_style == SeriesStyle::Linear {
@@ -641,7 +650,7 @@ pub fn show(
                         }
                         if options.series_style != SeriesStyle::Linear {
                             plot_ui.points(
-                                Points::new(source_label, points.clone())
+                                Points::new(source_label, points)
                                     .color(tint)
                                     .shape(marker(index))
                                     .filled(false)
@@ -675,10 +684,14 @@ pub fn show(
                 .y_axis_label("Count")
                 .include_y(0.0)
                 .show(ui, |plot_ui| {
-                    let values: Vec<_> = rows
-                        .iter()
-                        .filter_map(|&r| number(&table.rows[r][options.y]).and_then(transform))
-                        .collect();
+                    let mut values = Vec::with_capacity(rows.len());
+                    let mut groups = BTreeMap::<&str, Vec<f64>>::new();
+                    for &r in rows {
+                        if let Some(value) = number(&table.rows[r][options.y]).and_then(transform) {
+                            values.push(value);
+                            groups.entry(table.source(r)).or_default().push(value);
+                        }
+                    }
                     // Shared bin edges make overlaid source histograms comparable.
                     let bins = histogram(&values, options.bins);
                     if bins.is_empty() {
@@ -686,19 +699,12 @@ pub fn show(
                     }
                     let lower = bins[0].0 - bins[0].1 / 2.0;
                     let width = bins[0].1;
-                    for (index, source) in all_sources.iter().enumerate() {
+                    for (source, samples) in groups {
+                        let index = source_index(source);
                         let mut counts = vec![0; bins.len()];
-                        for &r in rows {
-                            if table.source(r) != source {
-                                continue;
-                            }
-                            if let Some(v) = number(&table.rows[r][options.y]).and_then(transform) {
-                                let i = (((v - lower) / width) as usize).min(bins.len() - 1);
-                                counts[i] += 1;
-                            }
-                        }
-                        if counts.iter().all(|&n| n == 0) {
-                            continue;
+                        for v in samples {
+                            let i = (((v - lower) / width) as usize).min(bins.len() - 1);
+                            counts[i] += 1;
                         }
                         let mut outline = vec![[lower, 0.0]];
                         let mut tops = Vec::new();
@@ -756,12 +762,7 @@ pub fn show(
                                         vec![[i as f64, mean]],
                                     )
                                     .color(tint)
-                                    .shape(marker(
-                                        all_sources
-                                            .iter()
-                                            .position(|s| s == &summary.source)
-                                            .unwrap_or(0),
-                                    ))
+                                    .shape(marker(source_index(&summary.source)))
                                     .radius(6.0),
                                 );
                                 if let Some(error) = s.standard_error {

@@ -1,6 +1,7 @@
 // Maser analysis keeps plotting and spectral-axis parameters explicit.
 #![allow(clippy::too_many_arguments)]
-use crate::png_compress::{compress_png_with_mode, CompressQuality};
+use crate::plot_bitmap::PlotBitmap;
+use crate::png_compress::CompressQuality;
 use ndarray::Array1;
 use plotters::prelude::*;
 use std::error::Error;
@@ -995,7 +996,9 @@ fn plot_maser_spectrum(
     gaussian_params: Option<&[(f64, f64, f64)]>,
     gaussian_baseline: Option<f64>,
 ) -> Result<(), Box<dyn Error>> {
-    let root = BitMapBackend::new(output_path, (1200, 700)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (1200, 700))
+        .with_legacy_compression(CompressQuality::Low)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     let (min_x, max_x) = data
@@ -1116,7 +1119,6 @@ fn plot_maser_spectrum(
     }
 
     root.present()?;
-    compress_png_with_mode(output_path, CompressQuality::Low);
     if write_npz {
         let axis: Vec<f64> = data.iter().map(|point| point.0).collect();
         let values: Vec<f32> = data.iter().map(|point| point.1).collect();
@@ -1156,7 +1158,9 @@ fn plot_on_off_spectra(
     freq_precision: usize,
     vel_precision: usize,
 ) -> Result<(), Box<dyn Error>> {
-    let root = BitMapBackend::new(output_path, (1200, 700)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (1200, 700))
+        .with_legacy_compression(CompressQuality::Low)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     let (min_x, max_x) = on_data
@@ -1239,7 +1243,6 @@ fn plot_on_off_spectra(
     }
 
     root.present()?;
-    compress_png_with_mode(output_path, CompressQuality::Low);
     if write_npz {
         let on_frequency_mhz: Vec<f64> = on_data.iter().map(|point| point.0).collect();
         let on_amplitude: Vec<f32> = on_data.iter().map(|point| point.1).collect();

@@ -36,5 +36,9 @@ plotters = { version = "0.3.7", default-features = false, features = ["bitmap_ba
 image = { version = "0.25.6", default-features = false, features = ["png"] }
 imagequant = "4.4.1"
 png = "0.17"
+rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3.13"

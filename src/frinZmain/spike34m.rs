@@ -1,5 +1,6 @@
 // Spike correction kernels retain explicit spectral and temporal axes.
 #![allow(clippy::too_many_arguments)]
+use crate::plot_bitmap::PlotBitmap;
 use std::error::Error;
 use std::fs;
 use std::io::Cursor;
@@ -8,24 +9,28 @@ use std::path::{Path, PathBuf};
 use num_complex::Complex;
 
 use crate::args::Args;
-use crate::fft::{apply_phase_correction_in_place_at_frequency, cached_fft_plan};
+use crate::bandpass::{bandpass_gains, read_bandpass_file};
+use crate::fft::{
+    apply_phase_correction_in_place_at_frequency, apply_phase_correction_in_place_at_times,
+    cached_fft_plan,
+};
 use crate::fitting;
 use crate::header::{available_cor_sectors, parse_header, CorHeader};
 use crate::input_support::open_input_data;
 use crate::output::insert_product_before_processing_suffixes;
 use crate::plot::{
-    plot_spectrum_amplitude_heatmap_with_spikes, plot_spectrum_phase_heatmap_with_spikes,
-    plot_spike34_delay_time_offset_phase_heatmap, plot_spike34_fit_residual,
+    plot_spectrum_pair, plot_spike34_delay_time_offset_phase_heatmap, plot_spike34_fit_residual,
     plot_spike34_frequency_spectrum_with_phase,
 };
-use crate::read::read_visibility_data;
+use crate::read::{read_cor_bytes, read_sector_time_offsets, read_visibility_data};
+use crate::rfi::parse_rfi_ranges;
 use crate::search;
 use crate::utils::rate_cal;
 use plotters::prelude::*;
 
 type C32 = Complex<f32>;
+type C64 = Complex<f64>;
 type SpectraRead = (CorHeader, Vec<Vec<C32>>, f32);
-type SpikeCorrectionResult = (Vec<Vec<C32>>, Vec<Vec<C32>>, f32, f32);
 
 #[derive(Clone, Debug)]
 pub struct SpikePeak {
@@ -350,6 +355,49 @@ pub fn detect_auto_spikes(header: &CorHeader, auto_spectra: &[Vec<C32>]) -> Vec<
     selected
 }
 
+pub(crate) fn spikes_on_cross_grid(
+    spikes: &[SpikePeak],
+    auto_header: &CorHeader,
+    cross_header: &CorHeader,
+) -> Vec<SpikePeak> {
+    let rbw_mhz =
+        f64::from(cross_header.sampling_speed) / f64::from(cross_header.fft_point) / 1.0e6;
+    let offset_mhz =
+        if auto_header.observing_frequency > 0.0 && cross_header.observing_frequency > 0.0 {
+            (auto_header.observing_frequency - cross_header.observing_frequency) / 1.0e6
+        } else {
+            0.0
+        };
+    let channels = f64::from(cross_header.fft_point / 2);
+    let mut mapped: Vec<_> = spikes
+        .iter()
+        .filter_map(|peak| {
+            let frequency_mhz = peak.frequency_mhz + offset_mhz;
+            let bin = frequency_mhz / rbw_mhz;
+            (0.0..channels).contains(&bin).then(|| SpikePeak {
+                // The rebinned channel contains all native bins below the next edge.
+                channel: (bin + 1.0e-9).floor().min(channels - 1.0) as usize,
+                frequency_mhz,
+                ..peak.clone()
+            })
+        })
+        .collect();
+    mapped.sort_by_key(|peak| peak.channel);
+    mapped.dedup_by_key(|peak| peak.channel);
+    mapped
+}
+
+pub(crate) fn spike_elapsed_times(recorded: &[f64], cadence: f32) -> Vec<f64> {
+    if recorded.windows(2).all(|pair| pair[1] > pair[0]) {
+        recorded.iter().map(|&time| time - recorded[0]).collect()
+    } else {
+        // Older files can have unset sector timestamps.
+        (0..recorded.len())
+            .map(|row| row as f64 * f64::from(cadence))
+            .collect()
+    }
+}
+
 fn extract_subband(
     full: &[C32],
     rows: usize,
@@ -392,33 +440,6 @@ pub struct SpikeIntervalCorrection {
     pub phase_deg: f64,
     pub delay_sample: f32,
     pub rate_hz: f32,
-}
-
-fn interval_range_records(
-    header: &CorHeader,
-    spikes: &[SpikePeak],
-    cols: usize,
-) -> Vec<SpikeIntervalCorrection> {
-    spike_interval_ranges(header, spikes, cols)
-        .into_iter()
-        .map(
-            |(left_spike_mhz, right_spike_mhz, start_channel, end_channel)| {
-                SpikeIntervalCorrection {
-                    left_spike_mhz,
-                    right_spike_mhz,
-                    start_channel,
-                    end_channel,
-                    center_mhz: 0.0,
-                    width_mhz: 0.0,
-                    amp_percent: 0.0,
-                    snr: 0.0,
-                    phase_deg: 0.0,
-                    delay_sample: 0.0,
-                    rate_hz: 0.0,
-                }
-            },
-        )
-        .collect()
 }
 
 fn spike_interval_ranges(
@@ -814,23 +835,18 @@ fn align_phase_to_line(phase: f64, frequency: f64, slope: f64, intercept: f64) -
     phase + 2.0 * std::f64::consts::PI * ((expected - phase) / (2.0 * std::f64::consts::PI)).round()
 }
 
-fn apply_global_and_safe_spike_correction(
+pub(crate) fn apply_spike_fullband_correction(
+    visibility: &mut [C32],
     header: &CorHeader,
-    spectra: &[Vec<C32>],
     effective_integ_time: f32,
-    spikes: &[SpikePeak],
-    intervals: &[SpikeIntervalCorrection],
+    elapsed: &[f64],
     args: &Args,
     current_obs_time: &chrono::DateTime<chrono::Utc>,
     file_start_time: &chrono::DateTime<chrono::Utc>,
-) -> Result<SpikeCorrectionResult, Box<dyn Error>> {
-    if spectra.is_empty() || spectra[0].is_empty() {
-        return Ok((spectra.to_vec(), spectra.to_vec(), 0.0, 0.0));
-    }
-    let cols = spectra[0].len();
-    let rows = spectra.len();
-    let search_vec: Vec<C32> = spectra.iter().flat_map(|row| row.iter().copied()).collect();
-    let current_length = rows as i32;
+    rfi_ranges: &[(usize, usize)],
+    bandpass: &Option<Vec<C32>>,
+) -> Result<(f32, f32), Box<dyn Error>> {
+    let rows = elapsed.len() as i32;
     let mut local_args = args.clone();
     local_args.spike34m = None;
     local_args.search = vec!["peak".to_string()];
@@ -846,20 +862,21 @@ fn apply_global_and_safe_spike_correction(
     local_args.jerk_correct = 0.0;
     local_args.snap_correct = 0.0;
     local_args.rate_padding = 1;
-    let result = search::run_peak_search(
-        &search_vec,
+    let result = search::run_peak_search_with_phase_times(
+        visibility,
         header,
-        current_length,
-        rows as i32,
+        rows,
+        rows,
         effective_integ_time,
         current_obs_time,
         file_start_time,
-        &[],
-        &None,
+        rfi_ranges,
+        bandpass,
         &local_args,
         header.number_of_sector,
         local_args.cpu,
         None,
+        elapsed,
     )?;
     let delay = result.analysis_results.residual_delay;
     let rate = if rows > 1 {
@@ -867,30 +884,21 @@ fn apply_global_and_safe_spike_correction(
     } else {
         0.0
     };
-    let mut flat: Vec<C32> = spectra.iter().flat_map(|row| row.iter().copied()).collect();
-    apply_phase_correction_in_place_at_frequency(
-        &mut flat,
-        cols,
+    apply_phase_correction_in_place_at_times(
+        visibility,
+        (header.fft_point / 2) as usize,
         rate,
         delay,
         0.0,
         0.0,
         0.0,
-        effective_integ_time,
         header.sampling_speed as u32,
         header.fft_point as u32,
-        0.0,
+        elapsed,
         header.observing_frequency,
+        args.channel_origin_bins,
     );
-    let globally_corrected: Vec<Vec<C32>> = flat.chunks(cols).map(|row| row.to_vec()).collect();
-    let corrected = apply_interval_delay_rate_correction(
-        header,
-        &globally_corrected,
-        effective_integ_time,
-        spikes,
-        intervals,
-    );
-    Ok((globally_corrected, corrected, delay, rate))
+    Ok((delay, rate))
 }
 
 fn edge_taper(frequency_mhz: &[f64], last_spike_mhz: f64, width_mhz: f64) -> Vec<f64> {
@@ -1155,23 +1163,14 @@ pub fn estimate_spike_fit_diagnostics(
 }
 
 fn apply_interval_delay_only_correction(
-    header: &CorHeader,
     spectra: &[Vec<C32>],
-    effective_integ_time: f32,
-    spikes: &[SpikePeak],
     intervals: &[SpikeIntervalCorrection],
+    diagnostics: Option<&SpikeFitDiagnostics>,
 ) -> Vec<Vec<C32>> {
     if spectra.is_empty() || spectra[0].is_empty() || intervals.is_empty() {
         return spectra.to_vec();
     }
-    let Some(diagnostics) = estimate_spike_fit_diagnostics(
-        header,
-        spectra,
-        effective_integ_time,
-        spikes,
-        intervals,
-        None,
-    ) else {
+    let Some(diagnostics) = diagnostics else {
         return spectra.to_vec();
     };
     let rows = spectra.len();
@@ -1268,114 +1267,281 @@ fn apply_interval_time_offset_phase_correction(
         .collect()
 }
 
-fn apply_interval_delay_rate_correction(
-    _header: &CorHeader,
-    spectra: &[Vec<C32>],
-    effective_integ_time: f32,
-    spikes: &[SpikePeak],
-    intervals: &[SpikeIntervalCorrection],
-) -> Vec<Vec<C32>> {
-    if spectra.is_empty() || spectra[0].is_empty() || intervals.is_empty() {
-        return spectra.to_vec();
-    }
-    let Some(diagnostics) = estimate_spike_fit_diagnostics(
-        _header,
-        spectra,
-        effective_integ_time,
-        spikes,
-        intervals,
-        None,
-    ) else {
-        return spectra.to_vec();
-    };
-    let rows = spectra.len();
-    let cols = spectra[0].len();
-    let mut corrected_flat: Vec<C32> = spectra.iter().flat_map(|row| row.iter().copied()).collect();
+#[derive(Clone, Copy, Default)]
+struct ChannelSum {
+    sum: C64,
+    power: f64,
+    count: usize,
+}
 
-    // The full-band search has already removed the common delay/rate.  What
-    // remains is the interval residual model: a fitted frequency-dependent
-    // phase offset plus the residual time rate measured per channel.  Apply
-    // that model directly to every visibility cell.  A sub-band FFT
-    // correction followed by restoring the interval mean would cancel the
-    // phase jump at a YAMAGU34 spike that this operation is meant to remove.
-    let common_rate_hz = median(
-        diagnostics
-            .rate_hz
-            .iter()
-            .enumerate()
-            .filter(|(idx, rate)| diagnostics.reliable[*idx] && rate.is_finite())
-            .map(|(_, rate)| *rate)
-            .collect(),
-    );
-    for interval in intervals {
-        let start = interval.start_channel;
-        let end = interval.end_channel;
-        if start >= cols || end < start || end >= cols {
-            continue;
-        }
-        if end - start + 1 < 8 {
-            continue;
-        }
-        let indexes: Vec<usize> = (start..=end)
-            .filter(|&idx| {
-                diagnostics.interval_phase_fit_rad[idx].is_finite()
-                    && diagnostics.global_phase_fit_rad[idx].is_finite()
-                    && diagnostics.rate_hz[idx].is_finite()
-                    && diagnostics.reliable[idx]
-            })
-            .collect();
-        if indexes.len() < 2 {
-            continue;
-        }
-        let interval_rate_hz = median(
-            indexes
-                .iter()
-                .map(|&idx| diagnostics.rate_hz[idx])
-                .collect(),
-        );
-        let target_rate_residual = interval_rate_hz - common_rate_hz;
-        let smoothed_interval_rate = median(
-            indexes
-                .iter()
-                .map(|&idx| diagnostics.rate_residual_hz[idx])
-                .filter(|rate| rate.is_finite())
-                .collect(),
-        );
-        for row in 0..rows {
-            let time = row as f64 * effective_integ_time as f64;
-            for ch in start..=end {
-                let phase_offset =
-                    diagnostics.interval_phase_fit_rad[ch] - diagnostics.global_phase_fit_rad[ch];
-                if !phase_offset.is_finite() {
-                    continue;
-                }
-                // Use the frequency-smoothed per-channel residual rate rather
-                // than one independently searched rate for the whole interval.
-                // The latter leaves a staircase/jagged rate pattern between
-                // YAMAGU34 spikes because weak channels and RFI perturb each
-                // sub-band's median. Keep the interval search as a fallback
-                // for channels that did not yield a reliable time fit.
-                let rate_hz = if diagnostics.rate_residual_hz[ch].is_finite()
-                    && smoothed_interval_rate.is_finite()
-                    && common_rate_hz.is_finite()
-                {
-                    // Preserve the independently measured interval median and
-                    // replace only its channel-to-channel jagged component.
-                    diagnostics.rate_residual_hz[ch] + target_rate_residual - smoothed_interval_rate
-                } else {
-                    target_rate_residual
-                };
-                let phase = phase_offset + 2.0 * std::f64::consts::PI * rate_hz * time;
-                let factor = C32::new((-phase).cos() as f32, (-phase).sin() as f32);
-                corrected_flat[row * cols + ch] *= factor;
+fn coherent_channel_means(visibility: &[C32], excluded: &[bool]) -> Vec<C64> {
+    let mut channels = vec![ChannelSum::default(); excluded.len()];
+    for row in visibility.chunks_exact(excluded.len()) {
+        for ((&value, channel), &masked) in row.iter().zip(&mut channels).zip(excluded) {
+            let value = C64::new(f64::from(value.re), f64::from(value.im));
+            let power = value.norm_sqr();
+            if !masked && power.is_finite() && power > 0.0 {
+                channel.sum += value;
+                channel.power += power;
+                channel.count += 1;
             }
         }
     }
-
-    corrected_flat
-        .chunks(cols)
-        .map(|row| row.to_vec())
+    channels
+        .into_iter()
+        .map(|channel| {
+            if channel.count < 8 {
+                return C64::default();
+            }
+            let n = channel.count as f64;
+            let coherent_power = channel.sum.norm_sqr();
+            let noise_of_sum = (channel.power - coherent_power / n).max(0.0) * n / (n - 1.0);
+            // Use a relative coherent S/N cut so the same fit works after ACF normalization.
+            if coherent_power > 25.0 * noise_of_sum {
+                channel.sum / n
+            } else {
+                C64::default()
+            }
+        })
         .collect()
+}
+
+fn amplitude_limit(templates: &[C64]) -> f64 {
+    3.0 * median(
+        templates
+            .iter()
+            .map(|value| value.norm())
+            .filter(|&amp| amp > 0.0)
+            .collect(),
+    )
+}
+
+fn common_phase_series(visibility: &[C32], templates: &[C64], limit: f64) -> Vec<f64> {
+    let reference: Vec<_> = templates
+        .iter()
+        .map(|value| {
+            let amp = value.norm();
+            if amp > 0.0 {
+                value.conj() / amp
+            } else {
+                C64::default()
+            }
+        })
+        .collect();
+    visibility
+        .chunks_exact(templates.len())
+        .map(|row| {
+            let mut sum = C64::default();
+            let mut weight = 0.0;
+            for (&value, &rotate) in row.iter().zip(&reference) {
+                if rotate == C64::default() {
+                    continue;
+                }
+                let sample = C64::new(f64::from(value.re), f64::from(value.im));
+                let amp = sample.norm();
+                if amp.is_finite() && amp > 0.0 {
+                    let capped = amp.min(limit);
+                    sum += sample * rotate * (capped / amp);
+                    weight += capped;
+                }
+            }
+            if sum.norm() > 0.25 * weight {
+                sum.arg()
+            } else {
+                f64::NAN
+            }
+        })
+        .collect()
+}
+
+fn fit_common_time_phase(elapsed: &[f64], phase: &[f64], rf_scale: f64) -> Option<Vec<f64>> {
+    let (mut times, wrapped): (Vec<_>, Vec<_>) = elapsed
+        .iter()
+        .copied()
+        .zip(phase.iter().copied())
+        .filter(|&(_, value)| value.is_finite())
+        .unzip();
+    if times.len() < 4 {
+        return None;
+    }
+    let degree = ((times.len() - 1) / 3).min(4);
+    let mut phases: Vec<_> = unwrap_series(&wrapped)
+        .into_iter()
+        .map(|value| value / rf_scale)
+        .collect();
+    let mut coefficients = fitting::fit_polynomial_least_squares(&times, &phases, degree).ok()?;
+    for _ in 0..4 {
+        let residual: Vec<_> = times
+            .iter()
+            .zip(&phases)
+            .map(|(&time, &phase)| phase - evaluate_polynomial(&coefficients, time))
+            .collect();
+        let center = median(residual.clone());
+        let threshold = (3.5 * robust_sigma(&residual)).max(1.5_f64.to_radians());
+        let (kept_times, kept_phases): (Vec<_>, Vec<_>) = times
+            .iter()
+            .copied()
+            .zip(phases.iter().copied())
+            .zip(residual)
+            .filter_map(|(sample, error)| ((error - center).abs() <= threshold).then_some(sample))
+            .unzip();
+        if kept_times.len() < 2 * (degree + 1) || kept_times.len() == times.len() {
+            break;
+        }
+        coefficients =
+            fitting::fit_polynomial_least_squares(&kept_times, &kept_phases, degree).ok()?;
+        times = kept_times;
+        phases = kept_phases;
+    }
+    let first = times[0];
+    let last = times[times.len() - 1];
+    let phase_at_start = evaluate_polynomial(&coefficients, first);
+    Some(
+        elapsed
+            .iter()
+            .map(|&time| {
+                evaluate_polynomial(&coefficients, time.clamp(first, last)) - phase_at_start
+            })
+            .collect(),
+    )
+}
+
+fn channel_phase_factors(header: &CorHeader, spikes: &[SpikePeak], templates: &[C64]) -> Vec<C32> {
+    let cols = templates.len();
+    let cap = amplitude_limit(templates);
+    let reference: C64 = templates
+        .iter()
+        .filter(|value| **value != C64::default())
+        .map(|&value| value * (cap / value.norm()).min(1.0))
+        .sum();
+    let phase_reference = reference.arg();
+    let frequency = frequency_axis_mhz(header, cols);
+    let reliable: Vec<_> = templates
+        .iter()
+        .map(|&value| value != C64::default())
+        .collect();
+    let mut phases = vec![0.0; cols];
+    let mut start = 0;
+    for end in spikes.iter().map(|peak| peak.channel).chain([cols]) {
+        let interval = start..end;
+        let measured: Vec<_> = interval
+            .clone()
+            .filter(|&channel| reliable[channel])
+            .map(|channel| wrap_phase(templates[channel].arg() - phase_reference))
+            .collect();
+        for (channel, phase) in interval
+            .clone()
+            .filter(|&channel| reliable[channel])
+            .zip(unwrap_series(&measured))
+        {
+            phases[channel] = phase;
+        }
+        // Keep the measured phase at well-detected channels. Interpolate the
+        // others, including the spike bin at the start, within this interval.
+        let interpolated = interpolate_valid(
+            &phases[interval.clone()],
+            &frequency[interval.clone()],
+            &reliable[interval.clone()],
+        );
+        phases[interval].copy_from_slice(&interpolated);
+        start = end;
+    }
+    phases
+        .into_iter()
+        .map(|phase| C32::from_polar(1.0, -phase as f32))
+        .collect()
+}
+
+pub(crate) struct SpikeResidualFit {
+    time_phase_rad: Vec<f64>,
+    templates: Vec<C64>,
+    before_phase_rad: Vec<f64>,
+    channel_factors: Vec<C32>,
+}
+
+pub(crate) fn apply_spike_residual_correction(
+    visibility: &mut [C32],
+    header: &CorHeader,
+    elapsed: &[f64],
+    spikes: &[SpikePeak],
+    args: &Args,
+    rfi_ranges: &[(usize, usize)],
+    bandpass: Option<&[C32]>,
+) -> Option<SpikeResidualFit> {
+    let cols = (header.fft_point / 2) as usize;
+    if cols == 0 || elapsed.len().checked_mul(cols) != Some(visibility.len()) {
+        return None;
+    }
+    let mut excluded = args.rfi_npz_mask.as_deref().map_or_else(
+        || vec![false; cols],
+        |mask| mask.frequency_channel_mask(cols, header.sampling_speed, header.fft_point),
+    );
+    excluded[0] = true;
+    for spike in spikes {
+        excluded[spike.channel] = true;
+    }
+    for &(start, end) in rfi_ranges {
+        if let Some(mask) = excluded.get_mut(start..end.saturating_add(1).min(cols)) {
+            mask.fill(true);
+        }
+    }
+
+    let templates = coherent_channel_means(visibility, &excluded);
+    if templates
+        .iter()
+        .filter(|&&value| value != C64::default())
+        .count()
+        < 8
+    {
+        return None;
+    }
+    let cap = amplitude_limit(&templates);
+    let before_phase_rad = common_phase_series(visibility, &templates, cap);
+    let rf_step = if header.observing_frequency > f64::EPSILON {
+        f64::from(header.sampling_speed) / f64::from(header.fft_point) / header.observing_frequency
+    } else {
+        0.0
+    };
+    let mut weighted_channel = 0.0;
+    let mut weight_sum = 0.0;
+    for (channel, value) in templates.iter().enumerate() {
+        let weight = value.norm().min(cap);
+        weighted_channel += channel as f64 * weight;
+        weight_sum += weight;
+    }
+    let rf_origin = 1.0 + args.channel_origin_bins * rf_step;
+    let rf_scale = rf_origin + rf_step * weighted_channel / weight_sum;
+    let time_phase_rad = fit_common_time_phase(elapsed, &before_phase_rad, rf_scale)
+        .unwrap_or_else(|| vec![0.0; elapsed.len()]);
+    // Scale the common phase by sky frequency, as for the full-band fringe rate.
+    for (row, &phase) in visibility.chunks_exact_mut(cols).zip(&time_phase_rad) {
+        let mut rotate = C64::from_polar(1.0, -phase * rf_origin);
+        let step = C64::from_polar(1.0, -phase * rf_step);
+        for value in row {
+            *value *= C32::new(rotate.re as f32, rotate.im as f32);
+            rotate *= step;
+        }
+    }
+
+    let mut stopped_templates = coherent_channel_means(visibility, &excluded);
+    if let Some(bandpass) = bandpass {
+        // Downstream search applies the bandpass, so fit the residual in that frame.
+        for (value, gain) in stopped_templates.iter_mut().zip(bandpass_gains(bandpass)) {
+            *value *= gain;
+        }
+    }
+    let factors = channel_phase_factors(header, spikes, &stopped_templates);
+    for row in visibility.chunks_exact_mut(cols) {
+        for (value, factor) in row.iter_mut().zip(&factors) {
+            *value *= factor;
+        }
+    }
+    Some(SpikeResidualFit {
+        time_phase_rad,
+        templates,
+        before_phase_rad,
+        channel_factors: factors,
+    })
 }
 
 pub fn apply_spike_interval_residual_correction(
@@ -1384,28 +1550,59 @@ pub fn apply_spike_interval_residual_correction(
     effective_integ_time: f32,
     spikes: &[SpikePeak],
 ) -> Vec<Vec<C32>> {
-    let intervals: Vec<SpikeIntervalCorrection> =
-        spike_interval_ranges(header, spikes, spectra[0].len())
-            .into_iter()
-            .map(
-                |(left_spike_mhz, right_spike_mhz, start_channel, end_channel)| {
-                    SpikeIntervalCorrection {
-                        left_spike_mhz,
-                        right_spike_mhz,
-                        start_channel,
-                        end_channel,
-                        center_mhz: 0.0,
-                        width_mhz: 0.0,
-                        amp_percent: 0.0,
-                        snr: 0.0,
-                        phase_deg: 0.0,
-                        delay_sample: 0.0,
-                        rate_hz: 0.0,
-                    }
-                },
-            )
+    let cols = (header.fft_point / 2) as usize;
+    if cols == 0 || spectra.iter().any(|row| row.len() != cols) || spikes.is_empty() {
+        return spectra.to_vec();
+    }
+    let elapsed: Vec<_> = (0..spectra.len())
+        .map(|row| row as f64 * f64::from(effective_integ_time))
+        .collect();
+    let mut visibility: Vec<_> = spectra.iter().flatten().copied().collect();
+    let spikes = spikes_on_cross_grid(spikes, header, header);
+    apply_spike_residual_correction(
+        &mut visibility,
+        header,
+        &elapsed,
+        &spikes,
+        &Args::default(),
+        &[],
+        None,
+    );
+    visibility.chunks_exact(cols).map(<[C32]>::to_vec).collect()
+}
+
+fn write_time_phase_table(
+    path: &Path,
+    elapsed: &[f64],
+    corrected: &[C32],
+    fit: Option<&SpikeResidualFit>,
+) -> Result<(), Box<dyn Error>> {
+    let after = fit.map(|fit| {
+        let excluded: Vec<_> = fit
+            .templates
+            .iter()
+            .map(|&value| value == C64::default())
             .collect();
-    apply_interval_delay_rate_correction(header, spectra, effective_integ_time, spikes, &intervals)
+        let after_templates = coherent_channel_means(corrected, &excluded);
+        common_phase_series(corrected, &after_templates, amplitude_limit(&fit.templates))
+    });
+    let mut out = String::from(
+        "# Before and after are measured relative to the respective coherent channel means.\n\
+         # The applied time phase is referenced to the first usable sector and the header observing frequency.\n\
+         elapsed_s\tfullband_phase_deg\tapplied_time_phase_deg\tspike34_phase_deg\n",
+    );
+    for (i, &time) in elapsed.iter().enumerate() {
+        let before = fit.map_or(f64::NAN, |fit| fit.before_phase_rad[i].to_degrees());
+        let applied = fit.map_or(0.0, |fit| fit.time_phase_rad[i].to_degrees());
+        let after = after
+            .as_ref()
+            .map_or(f64::NAN, |values| values[i].to_degrees());
+        out.push_str(&format!(
+            "{time:.9}\t{before:.6}\t{applied:.6}\t{after:.6}\n",
+        ));
+    }
+    fs::write(path, out)?;
+    Ok(())
 }
 
 fn average_spectrum(spectra: &[Vec<C32>]) -> Vec<C32> {
@@ -1434,6 +1631,7 @@ fn write_frequency_spectrum_table(
     search_rate: f32,
     fit_before_phase_deg: Option<&[f32]>,
     fit_after_phase_deg: Option<&[f32]>,
+    fit: Option<&SpikeResidualFit>,
 ) -> Result<(), Box<dyn Error>> {
     if frequency_mhz.len() != raw.len()
         || raw.len() != fullband_corrected.len()
@@ -1444,7 +1642,7 @@ fn write_frequency_spectrum_table(
         return Err("spike34 frequency spectrum table has inconsistent lengths".into());
     }
     let mut out = String::from(
-        "frequency_MHz\traw_amplitude\traw_phase_deg\tsearch_corrected_amplitude\tsearch_corrected_phase_deg\tspike34_corrected_amplitude\tspike34_corrected_phase_deg\tfit_before_phase_deg\tfit_after_phase_deg\tsearch_delay_sample\tsearch_rate_Hz\n",
+        "frequency_MHz\traw_amplitude\traw_phase_deg\tsearch_corrected_amplitude\tsearch_corrected_phase_deg\tspike34_corrected_amplitude\tspike34_corrected_phase_deg\tfit_before_phase_deg\tfit_after_phase_deg\tsearch_delay_sample\tsearch_rate_Hz\tapplied_channel_phase_deg\n",
     );
     for i in 0..frequency_mhz.len() {
         let before = raw[i];
@@ -1456,8 +1654,9 @@ fn write_frequency_spectrum_table(
         let fit_after = fit_after_phase_deg
             .map(|values| values[i])
             .unwrap_or(f32::NAN);
+        let applied_phase = fit.map_or(0.0, |fit| -fit.channel_factors[i].arg().to_degrees());
         out.push_str(&format!(
-            "{:.9}\t{:.9e}\t{:.6}\t{:.9e}\t{:.6}\t{:.9e}\t{:.6}\t{:.6}\t{:.6}\t{search_delay:.9}\t{search_rate:.9}\n",
+            "{:.9}\t{:.9e}\t{:.6}\t{:.9e}\t{:.6}\t{:.9e}\t{:.6}\t{:.6}\t{:.6}\t{search_delay:.9}\t{search_rate:.9}\t{applied_phase:.6}\n",
             frequency_mhz[i],
             before.norm(),
             before.arg().to_degrees(),
@@ -1839,7 +2038,7 @@ fn write_spike_rate_spectrum_search_corrected(
         .filter(|value| value.is_finite())
         .fold(0.0f64, f64::max)
         .max(1.0);
-    let root = BitMapBackend::new(output_png, (1400, 900)).into_drawing_area();
+    let root = PlotBitmap::new(output_png, (1400, 900)).into_drawing_area();
     root.fill(&WHITE)?;
     let (rate_area, peak_area) = root.split_vertically(600);
     let mut rate_chart = ChartBuilder::on(&rate_area)
@@ -1945,9 +2144,27 @@ pub fn run_spike34m_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&out_dir)?;
 
     let (auto_header, auto_spectra, _) = read_all_spectra(spike_path)?;
-    let spikes = detect_auto_spikes(&auto_header, &auto_spectra);
-    if spikes.len() < 2 {
+    let auto_spikes = detect_auto_spikes(&auto_header, &auto_spectra);
+    if auto_spikes.len() < 2 {
         return Err("--spike34 found fewer than two YAMAGU34 auto-correlation spikes".into());
+    }
+    let buffer = open_input_data(input_path)?;
+    let cross = read_cor_bytes(buffer.as_slice(), &Default::default())?;
+    let input_header = cross.header;
+    let cols = (input_header.fft_point / 2) as usize;
+    let cross_effective_integ_time = cross.effective_integ_time;
+    let recorded = read_sector_time_offsets(
+        buffer.as_slice(),
+        &input_header,
+        0,
+        cross.sectors_read as usize,
+    )?;
+    let elapsed = spike_elapsed_times(&recorded, cross_effective_integ_time);
+    let spikes = spikes_on_cross_grid(&auto_spikes, &auto_header, &input_header);
+    if spikes.len() < 2 {
+        return Err(
+            "--spike34 found fewer than two YAMAGU34 spikes in the input frequency band".into(),
+        );
     }
 
     let base = input_path
@@ -1957,9 +2174,8 @@ pub fn run_spike34m_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
     let stem = insert_product_before_processing_suffixes(base, "spike34");
     let spike_table = out_dir.join(format!("{stem}_spikes.tsv"));
     let delay_rate_table = out_dir.join(format!("{stem}_delay_rate.tsv"));
-    write_spike_table(&spike_table, &spikes)?;
+    write_spike_table(&spike_table, &auto_spikes)?;
 
-    let (input_header, cross_spectra, cross_effective_integ_time) = read_all_spectra(input_path)?;
     let spike_channels: Vec<usize> = spikes.iter().map(|peak| peak.channel).collect();
     let amp_png = out_dir.join(format!("{stem}_rawvis_amp.png"));
     let phase_png = out_dir.join(format!("{stem}_rawvis_phase.png"));
@@ -1967,6 +2183,7 @@ pub fn run_spike34m_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
     let corrected_phase_png = out_dir.join(format!("{stem}_rawvis_corrected_phase.png"));
     let spectrum_before_after_png = out_dir.join(format!("{stem}_spectrum_before_after.png"));
     let spectrum_before_after_tsv = out_dir.join(format!("{stem}_spectrum_before_after.tsv"));
+    let time_phase_tsv = out_dir.join(format!("{stem}_time_phase.tsv"));
     let fit_residual_png = out_dir.join(format!("{stem}_fit_residual.png"));
     let fit_residual_tsv = out_dir.join(format!("{stem}_fit_residual.tsv"));
     let phase_offset_tsv = out_dir.join(format!("{stem}_phase_offset.tsv"));
@@ -1976,43 +2193,90 @@ pub fn run_spike34m_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
         out_dir.join(format!("{stem}_delay_time_offset_boundary.tsv"));
     let rate_spectrum_png = out_dir.join(format!("{stem}_rate_spectrum_search_corrected.png"));
     let rate_spectrum_tsv = out_dir.join(format!("{stem}_rate_spectrum_search_corrected.tsv"));
-    let buffer = open_input_data(input_path)?;
-    let mut time_cursor = Cursor::new(buffer.as_slice());
-    let _time_header = parse_header(&mut time_cursor)?;
-    time_cursor.set_position(0);
-    let (_, file_start_time, _) =
-        read_visibility_data(&mut time_cursor, &input_header, 1, 0, 0, false, &[])?;
-    time_cursor.set_position(256);
-    let (_, current_obs_time, _) = read_visibility_data(
-        &mut time_cursor,
+    let file_start_time = cross.obs_time;
+    let rbw_mhz =
+        f64::from(input_header.sampling_speed) / f64::from(input_header.fft_point) / 1.0e6;
+    let rfi_ranges = parse_rfi_ranges(&args.rfi, rbw_mhz as f32)?;
+    let bandpass = args
+        .bandpass
+        .as_deref()
+        .map(read_bandpass_file)
+        .transpose()?
+        .filter(|table| table.len() == cols);
+    let mut fullband_visibility = cross.visibility.clone();
+    apply_phase_correction_in_place_at_times(
+        &mut fullband_visibility,
+        cols,
+        args.rate_correct,
+        args.delay_correct,
+        args.acel_correct,
+        args.jerk_correct,
+        args.snap_correct,
+        input_header.sampling_speed as u32,
+        input_header.fft_point as u32,
+        &elapsed,
+        input_header.observing_frequency,
+        args.channel_origin_bins,
+    );
+    let (delay, rate) = apply_spike_fullband_correction(
+        &mut fullband_visibility,
         &input_header,
-        input_header.number_of_sector,
-        0,
-        0,
-        false,
-        &[],
-    )?;
-    // First establish one full-band delay/rate solution and apply it.  The
-    // spike intervals are deliberately searched only after this common frame
-    // has been removed; searching the raw input independently per interval
-    // mixes the geometric fringe with the YAMAGU34 residual.
-    let interval_ranges = interval_range_records(&input_header, &spikes, cross_spectra[0].len());
-    let (fullband_spectra, _, search_delay, search_rate) = apply_global_and_safe_spike_correction(
-        &input_header,
-        &cross_spectra,
         cross_effective_integ_time,
-        &spikes,
-        &interval_ranges,
+        &elapsed,
         args,
-        &current_obs_time,
         &file_start_time,
+        &file_start_time,
+        &rfi_ranges,
+        &bandpass,
     )?;
+    let search_delay = args.delay_correct + delay;
+    let search_rate = args.rate_correct + rate;
+    let mut corrected_visibility = fullband_visibility.clone();
+    let fit = apply_spike_residual_correction(
+        &mut corrected_visibility,
+        &input_header,
+        &elapsed,
+        &spikes,
+        args,
+        &rfi_ranges,
+        bandpass.as_deref(),
+    );
+    write_time_phase_table(
+        &time_phase_tsv,
+        &elapsed,
+        &corrected_visibility,
+        fit.as_ref(),
+    )?;
+    println!("Spike34 time phase TSV: {}", time_phase_tsv.display());
+    if fit.is_none() {
+        eprintln!("#WARN: --spike34 residual fit has too few coherent channels in the input scan.");
+    }
+    if let Some(table) = &bandpass {
+        let gains: Vec<_> = bandpass_gains(table).collect();
+        for row in fullband_visibility
+            .chunks_exact_mut(cols)
+            .chain(corrected_visibility.chunks_exact_mut(cols))
+        {
+            for (value, gain) in row.iter_mut().zip(&gains) {
+                let calibrated = C64::new(f64::from(value.re), f64::from(value.im)) * gain;
+                *value = C32::new(calibrated.re as f32, calibrated.im as f32);
+            }
+        }
+    }
+    let to_spectra = |data: Vec<C32>| {
+        data.chunks_exact(cols)
+            .map(<[C32]>::to_vec)
+            .collect::<Vec<_>>()
+    };
+    let cross_spectra = to_spectra(cross.visibility);
+    let fullband_spectra = to_spectra(fullband_visibility);
+    let corrected_spectra = to_spectra(corrected_visibility);
     let interval_corrections = write_interval_delay_rate_table_from_spectra(
         args,
         &input_header,
         &fullband_spectra,
         cross_effective_integ_time,
-        &current_obs_time,
+        &file_start_time,
         &file_start_time,
         &delay_rate_table,
         &spikes,
@@ -2063,18 +2327,9 @@ pub fn run_spike34m_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
         )?;
     }
     let delay_corrected_spectra = apply_interval_delay_only_correction(
-        &input_header,
         &fullband_spectra,
-        cross_effective_integ_time,
-        &spikes,
         &interval_corrections,
-    );
-    let corrected_spectra = apply_interval_delay_rate_correction(
-        &input_header,
-        &fullband_spectra,
-        cross_effective_integ_time,
-        &spikes,
-        &interval_corrections,
+        diagnostics.as_ref(),
     );
     write_spike_rate_spectrum_search_corrected(
         &input_header,
@@ -2090,27 +2345,19 @@ pub fn run_spike34m_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
     let fullband_frequency_spectrum = average_spectrum(&fullband_spectra);
     let corrected_frequency_spectrum = average_spectrum(&corrected_spectra);
     let frequency_mhz = frequency_axis_mhz(&input_header, raw_frequency_spectrum.len());
-    let (fit_before_phase_deg, fit_after_phase_deg) = if let Some(diagnostics) =
-        diagnostics.as_ref()
-    {
-        let before: Vec<f32> = diagnostics
-            .phase0_unwrapped_rad
+    // Display both measured spectra on the same phase branch.
+    let phase_reference = f64::from(corrected_frequency_spectrum.iter().sum::<C32>().arg());
+    let phase_near_reference = |spectrum: &[C32]| {
+        spectrum
             .iter()
-            .map(|value| value.to_degrees() as f32)
-            .collect();
-        // Remove only the interval residual (interval fit - global fit). The
-        // global full-band trend is deliberately retained in the after series.
-        let after: Vec<f32> = diagnostics
-            .phase0_unwrapped_rad
-            .iter()
-            .zip(&diagnostics.global_phase_fit_rad)
-            .zip(&diagnostics.interval_phase_fit_rad)
-            .map(|((&phase, &global), &interval)| (phase - (interval - global)).to_degrees() as f32)
-            .collect();
-        (Some(before), Some(after))
-    } else {
-        (None, None)
+            .map(|value| {
+                (phase_reference + wrap_phase(f64::from(value.arg()) - phase_reference))
+                    .to_degrees() as f32
+            })
+            .collect::<Vec<_>>()
     };
+    let before_phase_deg = phase_near_reference(&fullband_frequency_spectrum);
+    let after_phase_deg = phase_near_reference(&corrected_frequency_spectrum);
     write_frequency_spectrum_table(
         &spectrum_before_after_tsv,
         &frequency_mhz,
@@ -2119,8 +2366,9 @@ pub fn run_spike34m_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
         &corrected_frequency_spectrum,
         search_delay,
         search_rate,
-        fit_before_phase_deg.as_deref(),
-        fit_after_phase_deg.as_deref(),
+        Some(&before_phase_deg),
+        Some(&after_phase_deg),
+        fit.as_ref(),
     )?;
     plot_spike34_frequency_spectrum_with_phase(
         &spectrum_before_after_png,
@@ -2131,8 +2379,8 @@ pub fn run_spike34m_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
             .iter()
             .map(|peak| peak.frequency_mhz)
             .collect::<Vec<_>>(),
-        fit_before_phase_deg.as_deref(),
-        fit_after_phase_deg.as_deref(),
+        Some(&before_phase_deg),
+        Some(&after_phase_deg),
     )?;
     if let Some(diagnostics) = diagnostics {
         write_fit_residual_table(&fit_residual_tsv, &diagnostics)?;
@@ -2212,18 +2460,11 @@ pub fn run_spike34m_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
             &spike_frequencies,
         )?;
     }
-    plot_spectrum_amplitude_heatmap_with_spikes(&amp_png, &cross_spectra, 0.0, &spike_channels)?;
-    plot_spectrum_phase_heatmap_with_spikes(&phase_png, &cross_spectra, 0.0, &spike_channels)?;
-    plot_spectrum_amplitude_heatmap_with_spikes(
+    plot_spectrum_pair(&amp_png, &phase_png, &cross_spectra, &spike_channels)?;
+    plot_spectrum_pair(
         &corrected_amp_png,
-        &corrected_spectra,
-        0.0,
-        &spike_channels,
-    )?;
-    plot_spectrum_phase_heatmap_with_spikes(
         &corrected_phase_png,
         &corrected_spectra,
-        0.0,
         &spike_channels,
     )?;
 
@@ -2277,4 +2518,108 @@ pub fn run_spike34m_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn residual_fit_aligns_channels_and_removes_nonlinear_wideband_phase() {
+        const COLS: usize = 96;
+        let header = CorHeader {
+            sampling_speed: 1_024_000_000,
+            observing_frequency: 8_192_000_000.0,
+            fft_point: (2 * COLS) as i32,
+            ..CorHeader::default()
+        };
+        let spikes: Vec<_> = [24, 56]
+            .into_iter()
+            .map(|channel| SpikePeak {
+                channel,
+                frequency_mhz: channel as f64 * 1024.0 / (2 * COLS) as f64,
+                auto_power: 1.0,
+                on_minus_off: 1.0,
+                snr: 12.0,
+            })
+            .collect();
+        let times: Vec<_> = (0..48)
+            .map(|row| row as f64 + if row >= 24 { 7.25 } else { 0.0 })
+            .collect();
+        let mut input = Vec::new();
+        for (row, &time) in times.iter().enumerate() {
+            let u = time / times[47];
+            let common_phase = -0.65 * u + 1.9 * u.powi(2) - 1.2 * u.powi(3) + 0.95 * u.powi(4);
+            for channel in 0..COLS {
+                let rf_scale = 1.0 + channel as f64 / (16 * COLS) as f64;
+                let interval = spikes.partition_point(|spike| spike.channel <= channel);
+                let channel_phase = [0.0, 0.9, -0.5][interval]
+                    + 0.012 * channel as f64
+                    + 0.15 * (1.1 * channel as f64).sin();
+                let sample = if row == 18 {
+                    C32::default()
+                } else if spikes.iter().any(|spike| spike.channel == channel) {
+                    C32::from_polar(8.0e-7, row as f32 * 1.3)
+                } else {
+                    C32::from_polar(1.0e-8, (channel_phase + rf_scale * common_phase) as f32)
+                };
+                input.push(sample);
+            }
+        }
+
+        let mut corrected = input.clone();
+        let fit = apply_spike_residual_correction(
+            &mut corrected,
+            &header,
+            &times,
+            &spikes,
+            &Args::default(),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(fit.time_phase_rad.last().unwrap().abs() > 0.9);
+        let phase_reference = corrected[1].conj() / corrected[1].norm();
+        for (index, (&before, &after)) in input.iter().zip(&corrected).enumerate() {
+            assert!((before.norm() - after.norm()).abs() <= 3.0e-7 * before.norm());
+            let channel = index % COLS;
+            if before != C32::default() && ![0, 24, 56].contains(&channel) {
+                assert!((after * phase_reference).arg().abs() < 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn residual_fit_leaves_incoherent_channels_alone() {
+        let header = CorHeader {
+            sampling_speed: 1_024_000_000,
+            observing_frequency: 8_192_000_000.0,
+            fft_point: 64,
+            ..CorHeader::default()
+        };
+        let times: Vec<_> = (0..16).map(f64::from).collect();
+        let input: Vec<_> = times
+            .iter()
+            .flat_map(|&time| {
+                (0..32).map(move |channel| {
+                    C32::from_polar(
+                        0.1,
+                        (std::f64::consts::TAU * time / 16.0 + channel as f64) as f32,
+                    )
+                })
+            })
+            .collect();
+        let mut corrected = input.clone();
+        assert!(apply_spike_residual_correction(
+            &mut corrected,
+            &header,
+            &times,
+            &[],
+            &Args::default(),
+            &[],
+            None,
+        )
+        .is_none());
+        assert_eq!(input, corrected);
+    }
 }

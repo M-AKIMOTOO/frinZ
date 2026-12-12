@@ -1,5 +1,7 @@
 // RFI histogram and mask APIs retain explicit axes and fit controls.
 #![allow(clippy::too_many_arguments)]
+use crate::plot_bitmap::PlotBitmap;
+use crate::png_compress::CompressQuality;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +14,7 @@ use crate::plot::rasterize_rgb_grid_on_axes_with_overlay;
 use plotters::backend::RGBPixel;
 use plotters::coord::Shift;
 use plotters::prelude::*;
+use plotters::style::text_anchor::{HPos, Pos, VPos};
 use rustfft::FftPlanner;
 use zip::ZipArchive;
 
@@ -1441,34 +1444,96 @@ pub fn detect_histogram_rfi(
     }
 }
 
-fn rayleigh_annotation(result: &HistogramRfiResult, bins_label: &str) -> Vec<String> {
+const HISTOGRAM_SIDEBAR_WIDTH: u32 = 328;
+const HISTOGRAM_BARS: [(&str, RGBAColor); 3] = [
+    ("All cells", RGBAColor(0, 0, 255, 0.45)),
+    ("RFI candidates", RGBAColor(255, 102, 0, 0.75)),
+    ("Known celestial", RGBAColor(0, 255, 255, 0.75)),
+];
+
+fn draw_histogram_sidebar(
+    area: &DrawingArea<PlotBitmap<'_>, Shift>,
+    result: &HistogramRfiResult,
+    show_threshold: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bars = HISTOGRAM_BARS
+        .into_iter()
+        .map(|(name, color)| (name, color.filled()));
+    let fit = [("Rayleigh fit", RED.stroke_width(3))];
+    let threshold = show_threshold.then_some(("RFI threshold", BLACK.stroke_width(3)));
+    draw_rfi_sidebar(area, result, bars.chain(fit).chain(threshold))
+}
+
+fn draw_rfi_sidebar(
+    area: &DrawingArea<PlotBitmap<'_>, Shift>,
+    result: &HistogramRfiResult,
+    legend: impl IntoIterator<Item = (&'static str, ShapeStyle)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    area.fill(&RGBColor(248, 249, 251))?;
+    let content = area.margin(30, 24, 24, 24);
+    let right = content.dim_in_pixel().0 as i32;
+    let heading = ("sans-serif", 24).into_font().style(FontStyle::Bold);
+    let label = ("sans-serif", 20)
+        .into_font()
+        .color(&RGBColor(55, 65, 81))
+        .pos(Pos::new(HPos::Left, VPos::Center));
+    let value = ("monospace", 20)
+        .into_font()
+        .color(&BLACK)
+        .pos(Pos::new(HPos::Right, VPos::Center));
+
+    content.draw(&Text::new("Legend", (0, 0), heading.clone()))?;
+    let mut y = 42;
+    for (name, style) in legend {
+        if style.filled {
+            content.draw(&Rectangle::new([(0, y - 6), (26, y + 6)], style))?;
+        } else {
+            content.draw(&PathElement::new([(0, y), (26, y)], style))?;
+        }
+        content.draw(&Text::new(name, (38, y), label.clone()))?;
+        y += 28;
+    }
+
+    content.draw(&PathElement::new(
+        [(0, y), (right, y)],
+        RGBColor(216, 222, 230),
+    ))?;
+    content.draw(&Text::new("Statistics", (0, y + 18), heading))?;
+    y += 60;
     let peak_percent = if result.hist_valid_count > 0 {
         100.0 * result.samples_ge_peak as f64 / result.hist_valid_count as f64
     } else {
         0.0
     };
-    vec![
-        format!("Samples               : {}", result.hist_valid_count),
-        format!("Valid samples         : {}", result.valid_count),
-        format!(
-            "Bins                  : {} ({bins_label})",
-            result.histogram_bins
+    let statistics = [
+        ("Samples", result.hist_valid_count.to_string()),
+        ("Fit samples", result.valid_count.to_string()),
+        ("Bins", result.histogram_bins.to_string()),
+        (
+            "Fringe-peak bin count",
+            result.fringe_peak_bin_count.to_string(),
         ),
-        format!("Fringe-peak bin count : {}", result.fringe_peak_bin_count),
-        format!(
-            "Samples >= peak       : {} ({peak_percent:.4}%)",
-            result.samples_ge_peak
+        ("Samples >= peak", result.samples_ge_peak.to_string()),
+        ("Fraction >= peak", format!("{peak_percent:.4}%")),
+        ("Fringe peak", format!("{:.6e}", result.fringe_peak)),
+        ("Rayleigh sigma", format!("{:.6e}", result.sigma)),
+        ("Rayleigh sigma MLE", format!("{:.6e}", result.sigma_mle)),
+        ("Initial sigma", format!("{:.6e}", result.sigma_initial)),
+        (
+            "Reduced chi-square",
+            format!("{:.6e}", result.reduced_chi_square),
         ),
-        format!("Fringe peak           : {:.6e}", result.fringe_peak),
-        format!("Rayleigh sigma        : {:.6e}", result.sigma),
-        format!("Rayleigh sigma MLE    : {:.6e}", result.sigma_mle),
-        format!("Rayleigh sigma init   : {:.6e}", result.sigma_initial),
-        format!("Rayleigh reduced chi2 : {:.6e}", result.reduced_chi_square),
-        format!("Rayleigh tail count   : {}", result.rayleigh_count),
-        format!("RFI tail threshold    : {:.6e}", result.threshold),
-        format!("RFI candidates        : {}", result.candidate_count),
-        format!("Celestial candidates  : {}", result.celestial_count),
-    ]
+        ("Rayleigh tail count", result.rayleigh_count.to_string()),
+        ("RFI threshold", format!("{:.6e}", result.threshold)),
+        ("RFI candidates", result.candidate_count.to_string()),
+        ("Celestial cells", result.celestial_count.to_string()),
+    ];
+    for (name, number) in statistics {
+        content.draw(&Text::new(name, (0, y), label.clone()))?;
+        content.draw(&Text::new(number, (right, y), value.clone()))?;
+        y += 28;
+    }
+    Ok(())
 }
 
 pub fn write_histogram_products(
@@ -1481,153 +1546,48 @@ pub fn write_histogram_products(
     let png_path = output_dir.join(format!("{stem}.png"));
     let tsv_path = output_dir.join(format!("{stem}.tsv"));
     let npz_path = output_dir.join(format!("{stem}.npz"));
-    let root = BitMapBackend::new(&png_path, (1600, 1000)).into_drawing_area();
+    let layouts = [
+        ("linear", "Linear", false, false),
+        ("logx", "Log x", true, false),
+        ("logy", "Log y", false, true),
+        ("logxy", "Log x / log y", true, true),
+    ];
+    let root = PlotBitmap::new(&png_path, (1600, 1000))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
-    let panels = root.split_evenly((2, 2));
-    let annotation_linear = rayleigh_annotation(result, "linear");
-    let annotation_logx = rayleigh_annotation(result, "log10");
-    let annotation_logy = rayleigh_annotation(result, "linear");
-    let annotation_logxy = rayleigh_annotation(result, "log10");
-    draw_histogram_panel(
-        &panels[0],
-        "linear",
-        &result.hist_edges,
-        &result.hist_counts,
-        &result.expected_counts,
-        &result.rfi_hist_counts,
-        &result.celestial_hist_counts,
-        result.threshold as f64,
-        &annotation_linear,
-        false,
-        false,
-    )?;
-    draw_histogram_panel(
-        &panels[1],
-        "log-x",
-        &result.log_edges,
-        &result.log_counts,
-        &result.log_expected_counts,
-        &result.rfi_log_counts,
-        &result.celestial_log_counts,
-        result.threshold as f64,
-        &annotation_logx,
-        true,
-        false,
-    )?;
-    draw_histogram_panel(
-        &panels[2],
-        "log-y",
-        &result.hist_edges,
-        &result.hist_counts,
-        &result.expected_counts,
-        &result.rfi_hist_counts,
-        &result.celestial_hist_counts,
-        result.threshold as f64,
-        &annotation_logy,
-        false,
-        true,
-    )?;
-    draw_histogram_panel(
-        &panels[3],
-        "log-x / log-y",
-        &result.log_edges,
-        &result.log_counts,
-        &result.log_expected_counts,
-        &result.rfi_log_counts,
-        &result.celestial_log_counts,
-        result.threshold as f64,
-        &annotation_logxy,
-        true,
-        true,
-    )?;
+    let (plots, sidebar) = root.split_horizontally(root.dim_in_pixel().0 - HISTOGRAM_SIDEBAR_WIDTH);
+    let panels = plots
+        .margin(16, 0, 0, 0)
+        .titled("Rayleigh histograms", ("sans-serif", 30))?
+        .split_evenly((2, 2));
+    let mut show_threshold = false;
+    for (panel, (_, title, log_x, log_y)) in panels.iter().zip(layouts) {
+        show_threshold |= draw_histogram_panel(panel, title, result, log_x, log_y)?;
+    }
+    draw_histogram_sidebar(&sidebar, result, show_threshold)?;
     root.present()?;
     drop(panels);
+    drop(sidebar);
+    drop(plots);
     drop(root);
-    crate::png_compress::compress_png_with_mode(
-        &png_path,
-        crate::png_compress::CompressQuality::High,
-    );
 
-    // Keep the individual files used by the Zig implementation as well as
-    // the compact four-panel overview above.  In particular, log-x and
-    // log-x/log-y retain the Rayleigh fit curve.
-    let individual = [
-        (
-            "linear",
-            &result.hist_edges,
-            &result.hist_counts,
-            &result.expected_counts,
-            &result.rfi_hist_counts,
-            &result.celestial_hist_counts,
-            result.threshold as f64,
-            false,
-            false,
-        ),
-        (
-            "logy",
-            &result.hist_edges,
-            &result.hist_counts,
-            &result.expected_counts,
-            &result.rfi_hist_counts,
-            &result.celestial_hist_counts,
-            result.threshold as f64,
-            false,
-            true,
-        ),
-        (
-            "logx",
-            &result.log_edges,
-            &result.log_counts,
-            &result.log_expected_counts,
-            &result.rfi_log_counts,
-            &result.celestial_log_counts,
-            result.threshold as f64,
-            true,
-            false,
-        ),
-        (
-            "logxy",
-            &result.log_edges,
-            &result.log_counts,
-            &result.log_expected_counts,
-            &result.rfi_log_counts,
-            &result.celestial_log_counts,
-            result.threshold as f64,
-            true,
-            true,
-        ),
-    ];
-    for (suffix, edges, counts, expected, rfi_counts, celestial_counts, threshold, log_x, log_y) in
-        individual
-    {
+    crate::plot::render_batch(&layouts, |&(suffix, title, log_x, log_y)| {
         let path = output_dir.join(format!("{basename}_hist_{suffix}.png"));
-        let annotation = rayleigh_annotation(result, if log_x { "log10" } else { "linear" });
-        write_histogram_png(
-            &path,
-            suffix,
-            edges,
-            counts,
-            expected,
-            rfi_counts,
-            celestial_counts,
-            threshold,
-            &annotation,
-            log_x,
-            log_y,
-        )?;
-    }
-    write_histogram_heatmap(
-        &output_dir.join(format!("{basename}_hist_imshow.png")),
-        result,
-        false,
-    )?;
-    write_histogram_heatmap(
-        &output_dir.join(format!("{basename}_hist_imshow_rfi.png")),
-        result,
-        true,
-    )?;
+        write_histogram_png(&path, title, result, log_x, log_y)
+    })?;
     let delay_rate_marginal_path = output_dir.join(format!("{basename}_hist_delay_rate.png"));
-    write_histogram_delay_rate_marginals(&delay_rate_marginal_path, result)?;
+    crate::plot::render_batch(&["imshow", "imshow_rfi", "delay_rate"], |&view| {
+        if view == "delay_rate" {
+            write_histogram_delay_rate_marginals(&delay_rate_marginal_path, result)
+        } else {
+            write_histogram_heatmap(
+                &output_dir.join(format!("{basename}_hist_{view}.png")),
+                result,
+                view == "imshow_rfi",
+            )
+        }
+    })?;
 
     let mut file = File::create(&tsv_path)?;
     writeln!(file, "# RFI histogram analysis")?;
@@ -1814,34 +1774,22 @@ pub fn write_histogram_products(
 fn write_histogram_png(
     path: &Path,
     title: &str,
-    edges: &[f64],
-    counts: &[u64],
-    expected: &[f64],
-    rfi_counts: &[u64],
-    celestial_counts: &[u64],
-    threshold: f64,
-    annotation: &[String],
+    result: &HistogramRfiResult,
     log_x: bool,
     log_y: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let root = BitMapBackend::new(path, (1280, 800)).into_drawing_area();
+    let root = PlotBitmap::new(path, (1280, 800))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
-    draw_histogram_panel(
-        &root,
-        title,
-        edges,
-        counts,
-        expected,
-        rfi_counts,
-        celestial_counts,
-        threshold,
-        annotation,
-        log_x,
-        log_y,
-    )?;
+    let (plot, sidebar) = root.split_horizontally(root.dim_in_pixel().0 - HISTOGRAM_SIDEBAR_WIDTH);
+    let title = format!("Rayleigh histogram ({title})");
+    let show_threshold = draw_histogram_panel(&plot, &title, result, log_x, log_y)?;
+    draw_histogram_sidebar(&sidebar, result, show_threshold)?;
     root.present()?;
+    drop(sidebar);
+    drop(plot);
     drop(root);
-    crate::png_compress::compress_png_with_mode(path, crate::png_compress::CompressQuality::High);
     Ok(())
 }
 
@@ -1945,14 +1893,23 @@ fn write_histogram_heatmap(
         log_max += 0.5;
     }
 
-    let root = BitMapBackend::new(path, (1500, 900)).into_drawing_area();
+    let root = PlotBitmap::new(path, (1500, 900))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
+    let (plot, sidebar) = if classified {
+        let (plot, sidebar) =
+            root.split_horizontally(root.dim_in_pixel().0 - HISTOGRAM_SIDEBAR_WIDTH);
+        (plot, Some(sidebar))
+    } else {
+        (root.clone(), None)
+    };
     let title = if classified {
         "Delay-rate amplitude: RFI/celestial classification"
     } else {
         "Delay-rate amplitude (all cells)"
     };
-    let mut chart = ChartBuilder::on(&root)
+    let mut chart = ChartBuilder::on(&plot)
         .margin(20)
         .caption(title, ("sans-serif", 30))
         .x_label_area_size(65)
@@ -1979,7 +1936,6 @@ fn write_histogram_heatmap(
         y_edges.push(histogram_cell_bounds(y_axis, row).0);
     }
     y_edges.push(histogram_cell_bounds(y_axis, rows - 1).1);
-    let heatmap_values: Vec<f64> = result.delay_amplitudes.iter().map(|&v| v as f64).collect();
     let (plot_x, plot_y) = chart.plotting_area().get_pixel_range();
     let bitmap_width = plot_x.len().max(1) as u32;
     let bitmap_height = plot_y.len().max(1) as u32;
@@ -1994,7 +1950,7 @@ fn write_histogram_heatmap(
         bitmap_height,
         &x_edges,
         &y_edges,
-        &heatmap_values,
+        &result.delay_amplitudes,
         (plot_x_min, plot_x_max),
         (plot_y_min, plot_y_max),
         false,
@@ -2049,49 +2005,20 @@ fn write_histogram_heatmap(
         .label_style(("sans-serif", 20))
         .axis_desc_style(("sans-serif", 24))
         .draw()?;
-    if classified {
-        chart
-            .draw_series(std::iter::once(PathElement::new(
-                vec![(plot_x_min, plot_y_min), (plot_x_min, plot_y_min)],
-                RED.stroke_width(2),
-            )))?
-            .label("RFI candidates")
-            .legend(|(x, y)| PathElement::new(vec![(x, y), (x + 25, y)], RED.stroke_width(2)));
-        chart
-            .draw_series(std::iter::once(PathElement::new(
-                vec![(plot_x_min, plot_y_min), (plot_x_min, plot_y_min)],
-                CYAN.stroke_width(2),
-            )))?
-            .label("Celestial fringe cross")
-            .legend(|(x, y)| PathElement::new(vec![(x, y), (x + 25, y)], CYAN.stroke_width(2)));
-        let annotation = rayleigh_annotation(result, "delay-rate");
-        let box_left = x_min + (x_max - x_min) * 0.02;
-        let box_right = x_min + (x_max - x_min) * 0.36;
-        let line_step = ((y_max - y_min) / (annotation.len() as f64 + 3.0)).max(1.0e-6);
-        let box_top = y_max - (y_max - y_min) * 0.02;
-        let box_bottom = (box_top - line_step * (annotation.len() as f64 + 1.0)).max(y_min);
-        chart.draw_series(std::iter::once(Rectangle::new(
-            [(box_left, box_bottom), (box_right, box_top)],
-            WHITE.mix(0.82).filled(),
-        )))?;
-        for (index, line) in annotation.iter().enumerate() {
-            let y = box_top - line_step * (index as f64 + 1.0);
-            chart.draw_series(std::iter::once(Text::new(
-                line.clone(),
-                (box_left + (x_max - x_min) * 0.008, y),
-                ("monospace", 13).into_font().color(&BLACK),
-            )))?;
-        }
-        chart
-            .configure_series_labels()
-            .border_style(BLACK)
-            .background_style(WHITE.mix(0.8))
-            .draw()?;
+    if let Some(sidebar) = sidebar {
+        draw_rfi_sidebar(
+            &sidebar,
+            result,
+            [
+                ("RFI candidates", RED.stroke_width(3)),
+                ("Celestial fringe cross", CYAN.stroke_width(3)),
+            ],
+        )?;
     }
     root.present()?;
     drop(chart);
+    drop(plot);
     drop(root);
-    crate::png_compress::compress_png_with_mode(path, crate::png_compress::CompressQuality::High);
     Ok(())
 }
 
@@ -2189,7 +2116,9 @@ fn write_histogram_delay_rate_marginals(
         log_max += 0.5;
     }
 
-    let root = BitMapBackend::new(path, (1850, 1300)).into_drawing_area();
+    let root = PlotBitmap::new(path, (1850, 1300))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
     let (top_row, bottom_row) = root.split_vertically(270);
     let (delay_area, blank_area) = top_row.split_horizontally(1400);
@@ -2212,13 +2141,15 @@ fn write_histogram_delay_rate_marginals(
         .label_style(("sans-serif", 16))
         .axis_desc_style(("sans-serif", 18))
         .draw()?;
-    for (delay, amplitude_sum) in delay_amplitude_sum.iter().copied().enumerate() {
-        let (left, right) = histogram_cell_bounds(&x_axis, delay);
-        delay_chart.draw_series(std::iter::once(Rectangle::new(
-            [(left, 0.0), (right, amplitude_sum)],
-            BLUE.mix(0.65).filled(),
-        )))?;
-    }
+    delay_chart.draw_series(delay_amplitude_sum.iter().copied().enumerate().map(
+        |(delay, amplitude_sum)| {
+            let (left, right) = histogram_cell_bounds(&x_axis, delay);
+            Rectangle::new(
+                [(left, 0.0), (right, amplitude_sum)],
+                BLUE.mix(0.65).filled(),
+            )
+        },
+    ))?;
 
     let mut rate_chart = ChartBuilder::on(&rate_area)
         .margin(10)
@@ -2236,13 +2167,15 @@ fn write_histogram_delay_rate_marginals(
         .label_style(("sans-serif", 16))
         .axis_desc_style(("sans-serif", 18))
         .draw()?;
-    for (rate, amplitude_sum) in rate_amplitude_sum.iter().copied().enumerate() {
-        let (bottom, top) = histogram_cell_bounds(&y_axis, rate);
-        rate_chart.draw_series(std::iter::once(Rectangle::new(
-            [(0.0, bottom), (amplitude_sum, top)],
-            BLUE.mix(0.65).filled(),
-        )))?;
-    }
+    rate_chart.draw_series(rate_amplitude_sum.iter().copied().enumerate().map(
+        |(rate, amplitude_sum)| {
+            let (bottom, top) = histogram_cell_bounds(&y_axis, rate);
+            Rectangle::new(
+                [(0.0, bottom), (amplitude_sum, top)],
+                BLUE.mix(0.65).filled(),
+            )
+        },
+    ))?;
 
     let mut plane_chart = ChartBuilder::on(&plane_area)
         .margin(10)
@@ -2271,11 +2204,6 @@ fn write_histogram_delay_rate_marginals(
         y_edges.push(histogram_cell_bounds(&y_axis, rate).0);
     }
     y_edges.push(histogram_cell_bounds(&y_axis, rows - 1).1);
-    let heatmap_values = result
-        .delay_amplitudes
-        .iter()
-        .map(|&value| value as f64)
-        .collect::<Vec<_>>();
     let (plot_x, plot_y) = plane_chart.plotting_area().get_pixel_range();
     let bitmap_width = plot_x.len().max(1) as u32;
     let bitmap_height = plot_y.len().max(1) as u32;
@@ -2288,7 +2216,7 @@ fn write_histogram_delay_rate_marginals(
         bitmap_height,
         &x_edges,
         &y_edges,
-        &heatmap_values,
+        &result.delay_amplitudes,
         (plot_x_min, plot_x_max),
         (plot_y_min, plot_y_max),
         false,
@@ -2361,25 +2289,35 @@ fn write_histogram_delay_rate_marginals(
     drop(rate_chart);
     drop(plane_chart);
     drop(root);
-    crate::png_compress::compress_png_with_mode(path, crate::png_compress::CompressQuality::High);
     Ok(())
 }
 
 fn draw_histogram_panel(
-    area: &DrawingArea<BitMapBackend<'_>, Shift>,
+    area: &DrawingArea<PlotBitmap<'_>, Shift>,
     title: &str,
-    edges: &[f64],
-    counts: &[u64],
-    expected: &[f64],
-    rfi_counts: &[u64],
-    celestial_counts: &[u64],
-    threshold: f64,
-    annotation: &[String],
+    result: &HistogramRfiResult,
     log_x: bool,
     log_y: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let (edges, counts, expected, rfi_counts, celestial_counts) = if log_x {
+        (
+            &result.log_edges,
+            &result.log_counts,
+            &result.log_expected_counts,
+            &result.rfi_log_counts,
+            &result.celestial_log_counts,
+        )
+    } else {
+        (
+            &result.hist_edges,
+            &result.hist_counts,
+            &result.expected_counts,
+            &result.rfi_hist_counts,
+            &result.celestial_hist_counts,
+        )
+    };
     if edges.len() < 2 || counts.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let tx = |value: f64| {
         if log_x {
@@ -2396,7 +2334,12 @@ fn draw_histogram_panel(
         }
     };
     let x0 = tx(edges[0]);
-    let x1 = tx(*edges.last().unwrap_or(&edges[0]));
+    let x1 = tx(edges[edges.len() - 1]);
+    let x_range = if log_x && x1 - x0 < 0.1 {
+        (x0 - 0.25)..(x1 + 0.25)
+    } else {
+        x0..x1
+    };
     let ymax = counts
         .iter()
         .chain(rfi_counts.iter())
@@ -2407,122 +2350,73 @@ fn draw_histogram_panel(
         * 1.15;
     let mut chart = ChartBuilder::on(area)
         .margin(24)
-        .caption(format!("Rayleigh histogram: {title}"), ("sans-serif", 28))
+        .caption(title, ("sans-serif", 28))
         .x_label_area_size(55)
-        .y_label_area_size(70)
-        .build_cartesian_2d(x0..x1.max(x0 + 1.0e-9), 0.0..ymax)?;
+        .y_label_area_size(80)
+        .build_cartesian_2d(x_range, 0.0..ymax)?;
     chart
         .configure_mesh()
         .disable_mesh()
         .x_desc(if log_x {
-            "log10 amplitude"
+            "log10(amplitude)"
         } else {
             "amplitude"
         })
-        .y_desc(if log_y { "log10(count+1)" } else { "count" })
+        .y_desc(if log_y { "log10(count + 1)" } else { "count" })
+        .x_labels(7)
+        .y_labels(7)
+        .x_label_formatter(&|value| {
+            if log_x || *value == 0.0 {
+                format!("{value:.1}")
+            } else {
+                format!("{value:.1e}")
+            }
+        })
+        .y_label_formatter(&|value| {
+            if log_y || ymax < 10.0 {
+                format!("{value:.1}")
+            } else if *value < 10_000.0 {
+                format!("{value:.0}")
+            } else {
+                format!("{value:.1e}")
+            }
+        })
         .label_style(("sans-serif", 18))
         .draw()?;
-    chart
-        .draw_series(edges.windows(2).zip(counts.iter()).map(|(window, count)| {
-            Rectangle::new(
-                [(tx(window[0]), 0.0), (tx(window[1]), ty(*count as f64))],
-                BLUE.mix(0.45).filled(),
-            )
-        }))?
-        .label("All cells")
-        .legend(|(x, y)| Rectangle::new([(x, y - 4), (x + 18, y + 4)], BLUE.mix(0.45).filled()));
-    if rfi_counts.len() == counts.len() {
-        chart
-            .draw_series(
-                edges
-                    .windows(2)
-                    .zip(rfi_counts.iter())
-                    .map(|(window, count)| {
-                        Rectangle::new(
-                            [(tx(window[0]), 0.0), (tx(window[1]), ty(*count as f64))],
-                            RGBColor(255, 102, 0).mix(0.75).filled(),
-                        )
-                    }),
-            )?
-            .label("RFI candidates")
-            .legend(|(x, y)| {
-                Rectangle::new(
-                    [(x, y - 4), (x + 18, y + 4)],
-                    RGBColor(255, 102, 0).mix(0.75).filled(),
-                )
-            });
-    }
-    if celestial_counts.len() == counts.len() {
-        chart
-            .draw_series(
-                edges
-                    .windows(2)
-                    .zip(celestial_counts.iter())
-                    .map(|(window, count)| {
-                        Rectangle::new(
-                            [(tx(window[0]), 0.0), (tx(window[1]), ty(*count as f64))],
-                            CYAN.mix(0.75).filled(),
-                        )
-                    }),
-            )?
-            .label("Known celestial")
-            .legend(|(x, y)| {
-                Rectangle::new([(x, y - 4), (x + 18, y + 4)], CYAN.mix(0.75).filled())
-            });
-    }
-    if expected.len() == counts.len() {
-        chart
-            .draw_series(LineSeries::new(
-                edges
-                    .windows(2)
-                    .zip(expected.iter())
-                    .map(|(window, value)| (tx(0.5 * (window[0] + window[1])), ty(*value))),
-                RED.stroke_width(3),
-            ))?
-            .label("Rayleigh fit")
-            .legend(|(x, y)| PathElement::new(vec![(x, y), (x + 20, y)], RED.stroke_width(3)));
-    }
-    if threshold.is_finite()
-        && threshold > 0.0
-        && threshold >= edges[0]
-        && threshold <= *edges.last().unwrap_or(&edges[0])
+    for ((_, color), series) in
+        HISTOGRAM_BARS
+            .into_iter()
+            .zip([counts, rfi_counts, celestial_counts])
     {
-        let threshold_x = tx(threshold);
-        chart
-            .draw_series(LineSeries::new(
-                [(threshold_x, 0.0), (threshold_x, ymax)],
-                BLACK.stroke_width(3),
-            ))?
-            .label("RFI threshold")
-            .legend(|(x, y)| PathElement::new(vec![(x, y), (x + 20, y)], BLACK.stroke_width(3)));
-    }
-    if !annotation.is_empty() {
-        let box_left = x0 + (x1 - x0) * 0.02;
-        let box_right = x0 + (x1 - x0) * 0.50;
-        // Keep the annotation inside the panel even for log-y plots, where
-        // ymax is only a few log-count units.  A fixed minimum step caused
-        // the lower lines to collapse at y=0 and become unreadable.
-        let line_step = ymax / (annotation.len() as f64 + 3.0);
-        let box_top = ymax * 0.98;
-        let box_bottom = (box_top - line_step * (annotation.len() as f64 + 1.0)).max(0.0);
-        chart.draw_series(std::iter::once(Rectangle::new(
-            [(box_left, box_bottom), (box_right, box_top)],
-            WHITE.mix(0.82).filled(),
-        )))?;
-        for (index, line) in annotation.iter().enumerate() {
-            let y = box_top - line_step * (index as f64 + 1.0);
-            chart.draw_series(std::iter::once(Text::new(
-                line.clone(),
-                (box_left + (x1 - x0) * 0.008, y),
-                ("monospace", 16).into_font().color(&BLACK),
-            )))?;
+        if series.len() == counts.len() {
+            chart.draw_series(edges.windows(2).zip(series).map(|(window, count)| {
+                Rectangle::new(
+                    [(tx(window[0]), 0.0), (tx(window[1]), ty(*count as f64))],
+                    color.filled(),
+                )
+            }))?;
         }
     }
-    chart
-        .configure_series_labels()
-        .background_style(WHITE.mix(0.85))
-        .border_style(BLACK)
-        .label_font(("sans-serif", 15))
-        .draw()?;
-    Ok(())
+    if expected.len() == counts.len() {
+        chart.draw_series(LineSeries::new(
+            edges
+                .windows(2)
+                .zip(expected.iter())
+                .map(|(window, value)| (tx(0.5 * (window[0] + window[1])), ty(*value))),
+            RED.stroke_width(3),
+        ))?;
+    }
+    let threshold = f64::from(result.threshold);
+    let show_threshold = threshold.is_finite()
+        && threshold > 0.0
+        && threshold >= edges[0]
+        && threshold <= edges[edges.len() - 1];
+    if show_threshold {
+        let threshold_x = tx(threshold);
+        chart.draw_series(LineSeries::new(
+            [(threshold_x, 0.0), (threshold_x, ymax)],
+            BLACK.stroke_width(3),
+        ))?;
+    }
+    Ok(show_threshold)
 }

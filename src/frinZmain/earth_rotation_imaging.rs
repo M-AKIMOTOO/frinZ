@@ -7,9 +7,10 @@ use crate::args::Args;
 use crate::bandpass::{bandpass_gains, read_bandpass_file};
 use crate::fft::apply_phase_correction_in_place_at_times;
 use crate::header::{available_cor_sectors, parse_header, CorHeader};
-use crate::input_support::open_input_data;
+use crate::input_support::open_sky_data;
 use crate::npy_output::{npz_sidecar_path, NamedNpz, NpyMeta};
 use crate::plot::rasterize_rgb_grid;
+use crate::plot_bitmap::PlotBitmap;
 use crate::processing::run_analysis_pipeline;
 use crate::read::{read_sector_metadata, read_visibility_data, sector_epochs};
 use crate::rfi::{flagged_channels, parse_rfi_ranges};
@@ -169,6 +170,7 @@ pub struct CleanComponent {
 
 #[derive(Debug, Clone)]
 pub struct ImagingCliOptions {
+    pub direct: bool,
     pub size: usize,
     pub cell_arcsec: Option<f64>,
     pub clean: bool,
@@ -181,6 +183,7 @@ pub struct ImagingCliOptions {
 impl Default for ImagingCliOptions {
     fn default() -> Self {
         Self {
+            direct: false,
             size: 256,
             cell_arcsec: None,
             clean: false,
@@ -208,6 +211,7 @@ pub fn parse_imaging_cli_options(tokens: &[String]) -> Result<ImagingCliOptions,
         let value_opt = parts.next().map(|v| v.trim());
 
         match key.as_str() {
+            "direct" if value_opt.is_none() => opts.direct = true,
             "size" => {
                 let value = value_opt
                     .ok_or_else(|| "imaging option 'size' requires a value".to_string())?;
@@ -225,7 +229,7 @@ pub fn parse_imaging_cli_options(tokens: &[String]) -> Result<ImagingCliOptions,
                 let parsed = value
                     .parse::<f64>()
                     .map_err(|_| format!("Invalid value for cell: '{}'", value))?;
-                if parsed <= 0.0 {
+                if !parsed.is_finite() || parsed <= 0.0 {
                     return Err("Cell size must be positive".into());
                 }
                 opts.cell_arcsec = Some(parsed);
@@ -243,7 +247,7 @@ pub fn parse_imaging_cli_options(tokens: &[String]) -> Result<ImagingCliOptions,
                 let parsed = value
                     .parse::<f64>()
                     .map_err(|_| format!("Invalid value for gain: '{}'", value))?;
-                if parsed <= 0.0 || parsed >= 1.0 {
+                if !parsed.is_finite() || parsed <= 0.0 || parsed >= 1.0 {
                     return Err("CLEAN gain must be between 0 and 1".into());
                 }
                 opts.clean_gain = parsed;
@@ -255,7 +259,7 @@ pub fn parse_imaging_cli_options(tokens: &[String]) -> Result<ImagingCliOptions,
                 let parsed = value
                     .parse::<f64>()
                     .map_err(|_| format!("Invalid value for threshold: '{}'", value))?;
-                if parsed <= 0.0 {
+                if !parsed.is_finite() || parsed <= 0.0 {
                     return Err("CLEAN threshold must be positive".into());
                 }
                 opts.clean_threshold_snr = parsed;
@@ -279,7 +283,7 @@ pub fn parse_imaging_cli_options(tokens: &[String]) -> Result<ImagingCliOptions,
                 let parsed = value
                     .parse::<f64>()
                     .map_err(|_| format!("Invalid value for vis_snr: '{}'", value))?;
-                if parsed <= 0.0 {
+                if !parsed.is_finite() || parsed <= 0.0 {
                     return Err("Visibility SNR threshold must be positive".into());
                 }
                 opts.vis_snr_min = Some(parsed);
@@ -289,6 +293,11 @@ pub fn parse_imaging_cli_options(tokens: &[String]) -> Result<ImagingCliOptions,
                 return Err(format!("Unknown imaging option '{}'", other));
             }
         }
+    }
+    if opts.direct && (opts.clean || opts.vis_snr_min.is_some()) {
+        return Err(
+            "Use direct with phase-calibrated visibilities, without clean or vis_snr".into(),
+        );
     }
     if !opts.clean && (gain_explicit || threshold_explicit || iter_explicit) {
         return Err(
@@ -324,6 +333,77 @@ pub fn perform_imaging(
     let config = ImagingConfig::new(image_size, cell_size_arcsec);
     let result = perform_imaging_with_config(visibilities, &config)?;
     Ok(result.dirty_image)
+}
+
+/// Direct weighted synthesis of the real dirty image and phase-centre response.
+/// Input visibilities use exp(-i phi). This path has no UV convolution kernel.
+pub fn perform_direct_imaging(
+    visibilities: &[Visibility],
+    config: &ImagingConfig,
+) -> Result<ImagingResult, String> {
+    use rayon::prelude::*;
+    let size = config.image_size;
+    let step = (config.cell_size_arcsec / 3600.).to_radians();
+    if !(2..=4096).contains(&size)
+        || !size.is_multiple_of(2)
+        || !step.is_finite()
+        || step <= 0.
+        || (size as f64 * step).powi(2) >= 2.
+    {
+        return Err(
+            "Direct imaging requires an even 2..4096 grid inside the tangent hemisphere".into(),
+        );
+    }
+    if config.clean.is_some() {
+        return Err(
+            "Direct imaging has a position-dependent PSF. Shift-invariant CLEAN is unsupported."
+                .into(),
+        );
+    }
+    if visibilities.iter().any(|v| {
+        v.weight < 0.
+            || ![v.u, v.v, v.w, v.real, v.imag, v.weight]
+                .iter()
+                .all(|x| x.is_finite())
+    }) {
+        return Err("Invalid visibility or negative weight".into());
+    }
+    let sum_w = visibilities.iter().map(|s| s.weight).sum::<f64>();
+    if !sum_w.is_finite() || sum_w <= 0. {
+        return Err("No valid visibility weights".into());
+    }
+    let mut image = vec![0.; size * size];
+    let mut beam = vec![0.; size * size];
+    let centre = (size / 2) as f64;
+    image
+        .par_chunks_mut(size)
+        .zip(beam.par_chunks_mut(size))
+        .enumerate()
+        .for_each(|(y, (row, psf))| {
+            let m = (centre - y as f64) * step;
+            for x in 0..size {
+                let l = (x as f64 - centre) * step;
+                let nz = crate::measurement::n_minus_one(l, m);
+                let mut value = 0.;
+                let mut response = 0.;
+                for s in visibilities {
+                    let (sn, cs) = (2. * PI * (s.u * l + s.v * m + s.w * nz)).sin_cos();
+                    value += s.weight * (s.real * cs - s.imag * sn);
+                    response += s.weight * cs;
+                }
+                row[x] = value / sum_w;
+                psf[x] = response / sum_w;
+            }
+        });
+    Ok(ImagingResult {
+        dirty_image: image,
+        dirty_beam: beam,
+        clean_image: None,
+        residual_image: None,
+        clean_components: None,
+        image_size: size,
+        cell_size_arcsec: config.cell_size_arcsec,
+    })
 }
 
 /// 追加設定付きのイメージングパイプライン。
@@ -655,6 +735,9 @@ pub fn run_earth_rotation_imaging(
         .as_ref()
         .ok_or("Earth-rotation imaging requires an input file")?;
 
+    if imaging_opts.direct && (!args.search.is_empty() || args.fft_rebin.is_some()) {
+        return Err("Direct imaging requires native phases. Omit --search and --fft-rebin".into());
+    }
     let (visibilities, header, effective_integ_time) = collect_visibilities_from_cor(
         input_path,
         args,
@@ -738,7 +821,12 @@ pub fn run_earth_rotation_imaging(
         );
     }
 
-    let result = perform_imaging_with_config(&visibilities, &config)?;
+    let result = if imaging_opts.direct {
+        println!("Direct synthesis with w term on native exposures and channels.");
+        perform_direct_imaging(&visibilities, &config)?
+    } else {
+        perform_imaging_with_config(&visibilities, &config)?
+    };
 
     let output_dir = prepare_imaging_output_dir(input_path)?;
     let base_name = input_path
@@ -746,6 +834,15 @@ pub fn run_earth_rotation_imaging(
         .and_then(|s| s.to_str())
         .unwrap_or("imaging");
 
+    let mut base_name = base_name.to_owned();
+    if imaging_opts.direct {
+        base_name.push_str("_direct");
+    }
+    let correction = if args.contamination_subtract.is_some() {
+        "_contamisubt"
+    } else {
+        ""
+    };
     let center = (result.image_size / 2) as f64;
     let ra_axis: Vec<f64> = (0..result.image_size)
         .map(|index| (index as f64 - center) * result.cell_size_arcsec)
@@ -772,38 +869,51 @@ pub fn run_earth_rotation_imaging(
             Ok(())
         };
 
-    let dirty_path = output_dir.join(format!("{}_dirty.png", base_name));
-    render_scalar_field_plot(
-        &dirty_path,
-        &result.dirty_image,
-        result.image_size,
-        result.cell_size_arcsec,
-        angle_unit,
-        true,
-        "Dirty Image",
-    )?;
+    let dirty_path = output_dir.join(format!("{base_name}_dirty{correction}.png"));
+    let beam_path = output_dir.join(format!("{base_name}_dirty_beam{correction}.png"));
+    let views = [
+        (
+            dirty_path.as_path(),
+            result.dirty_image.as_slice(),
+            true,
+            "Dirty Image",
+        ),
+        (
+            beam_path.as_path(),
+            result.dirty_beam.as_slice(),
+            false,
+            "Dirty Beam",
+        ),
+    ];
+    let draw = |&(path, field, symmetric, title): &(&Path, &[f64], bool, &str)| {
+        render_scalar_field_plot(
+            path,
+            field,
+            result.image_size,
+            result.cell_size_arcsec,
+            angle_unit,
+            symmetric,
+            title,
+        )
+    };
+    // Large maps have a canvas about nine times the input pixel count.
+    if result.image_size <= 512 {
+        crate::plot::render_batch(&views, draw)?;
+    } else {
+        views.iter().try_for_each(draw)?;
+    }
     if let Some(npz) = imaging_npz.as_mut() {
         add_image_npy(npz, "dirty_image", &result.dirty_image)?;
     }
     println!("Dirty image saved to {}", dirty_path.display());
 
-    let beam_path = output_dir.join(format!("{}_dirty_beam.png", base_name));
-    render_scalar_field_plot(
-        &beam_path,
-        &result.dirty_beam,
-        result.image_size,
-        result.cell_size_arcsec,
-        angle_unit,
-        false,
-        "Dirty Beam",
-    )?;
     if let Some(npz) = imaging_npz.as_mut() {
         add_image_npy(npz, "dirty_beam", &result.dirty_beam)?;
     }
     println!("Dirty beam saved to {}", beam_path.display());
 
     if let Some(ref clean) = result.clean_image {
-        let clean_path = output_dir.join(format!("{}_clean.png", base_name));
+        let clean_path = output_dir.join(format!("{base_name}_clean{correction}.png"));
         render_scalar_field_plot(
             &clean_path,
             clean,
@@ -820,7 +930,7 @@ pub fn run_earth_rotation_imaging(
     }
 
     if let Some(ref residual) = result.residual_image {
-        let residual_path = output_dir.join(format!("{}_residual.png", base_name));
+        let residual_path = output_dir.join(format!("{base_name}_residual{correction}.png"));
         render_scalar_field_plot(
             &residual_path,
             residual,
@@ -852,7 +962,8 @@ pub fn run_earth_rotation_imaging(
     }
 
     if let Some(ref components) = result.clean_components {
-        let components_path = output_dir.join(format!("{}_clean_components.json", base_name));
+        let components_path =
+            output_dir.join(format!("{base_name}_clean_components{correction}.json"));
         save_clean_components(
             &components_path,
             components,
@@ -887,7 +998,7 @@ fn collect_visibilities_from_cor(
     time_flag_ranges: &[(DateTime<Utc>, DateTime<Utc>)],
     pp_flag_ranges: &[(u32, u32)],
 ) -> Result<(Vec<Visibility>, CorHeader, f64), Box<dyn Error>> {
-    let input_data = open_input_data(input_path)?;
+    let input_data = open_sky_data(input_path, args)?;
     let mut cursor = Cursor::new(input_data.as_slice());
     let header = parse_header(&mut cursor)?;
     let available = available_cor_sectors(&header, input_data.as_slice().len())?;
@@ -909,6 +1020,9 @@ fn collect_visibilities_from_cor(
     let channel_hz = f64::from(header.sampling_speed) / f64::from(native_fft);
     let rfi_ranges = parse_rfi_ranges(&args.rfi, (channel_hz * 1.0e-6) as f32)?;
     let mut flagged = flagged_channels(channels, &rfi_ranges);
+    if imaging_opts.direct {
+        flagged[0] = true;
+    }
     if let Some(mask) = args.rfi_npz_mask.as_deref() {
         for (flag, imported) in flagged.iter_mut().zip(mask.frequency_channel_mask(
             channels,
@@ -937,6 +1051,13 @@ fn collect_visibilities_from_cor(
     } else {
         return Err("Bandpass channel count does not match the native or rebinned FFT".into());
     };
+    if imaging_opts.direct {
+        if let Some(bp) = bandpass.as_ref() {
+            for (flag, value) in flagged.iter_mut().zip(bp) {
+                *flag |= value.norm_sqr() <= 1.0e-18;
+            }
+        }
+    }
     let spectral_bins: Vec<_> = (0..channels)
         .step_by(group)
         .filter_map(|start| {
@@ -1122,7 +1243,8 @@ fn collect_visibilities_from_cor(
                 continue;
             }
             let mut end = start + 1;
-            while end < epochs.len()
+            while !imaging_opts.direct
+                && end < epochs.len()
                 && use_row[end]
                 && (utils::seconds_between(epochs[end], epochs[end - 1]) - cadence_seconds).abs()
                     <= cadence_seconds * 1.0e-3
@@ -1143,6 +1265,9 @@ fn collect_visibilities_from_cor(
             for (active, inv_wavelength) in &spectral_bins {
                 let sum: Complex<f64> = active.iter().map(|&channel| spectrum[channel]).sum();
                 let sample_count = (end - start) as f64 * active.len() as f64;
+                if imaging_opts.direct && sum == Complex::default() {
+                    continue;
+                }
                 let average = sum / sample_count;
                 visibilities.push(Visibility {
                     u: u * inv_wavelength,
@@ -1379,7 +1504,7 @@ fn render_scalar_field_plot(
     let canvas_width = plot_pixels + colorbar_pixels + 160;
     let canvas_height = plot_pixels + 160;
 
-    let backend = BitMapBackend::new(file_path, (canvas_width, canvas_height));
+    let backend = PlotBitmap::new(file_path, (canvas_width, canvas_height));
     let root = backend.into_drawing_area();
     root.fill(&WHITE)?;
     let root = root.margin(40, 40, 80, 80);
@@ -1422,14 +1547,17 @@ fn render_scalar_field_plot(
 
     let cell_size_deg = cell_size_arcsec / 3600.0;
     let cell_size_unit = cell_size_deg * angle_unit.multiplier;
-    let half_fov = cell_size_unit * (size as f64) / 2.0;
+    // The phase-centre pixel is at floor(size/2). Plot pixel edges,
+    // keeping the tick coordinates consistent with the saved NPZ axes.
+    let left = -((size / 2) as f64 + 0.5) * cell_size_unit;
+    let right = left + size as f64 * cell_size_unit;
     let font = ("sans-serif", 26).into_font();
     let mut chart = ChartBuilder::on(&plot_area)
         .caption(title, font.clone())
         .margin(10)
         .x_label_area_size(60)
         .y_label_area_size(60)
-        .build_cartesian_2d(-half_fov..half_fov, -half_fov..half_fov)?;
+        .build_cartesian_2d(left..right, -right..-left)?;
 
     chart
         .configure_mesh()
@@ -1442,12 +1570,6 @@ fn render_scalar_field_plot(
         .light_line_style(WHITE.mix(0.0))
         .draw()?;
 
-    let half = (size as f64) / 2.0;
-    let cell = cell_size_unit;
-    let values: Vec<f64> = data
-        .iter()
-        .map(|&value| if value.is_finite() { value } else { 0.0 })
-        .collect();
     let (plot_x, plot_y) = chart.plotting_area().get_pixel_range();
     let bitmap_width = plot_x.len().max(1) as u32;
     let bitmap_height = plot_y.len().max(1) as u32;
@@ -1456,10 +1578,11 @@ fn render_scalar_field_plot(
         bitmap_height,
         size,
         size,
-        &values,
         false,
         false,
-        &|value| {
+        |x, y| {
+            let value = data[y * size + x];
+            let value = if value.is_finite() { value } else { 0.0 };
             let t = if symmetric {
                 if range_max.abs() < 1.0e-12 {
                     0.5
@@ -1475,7 +1598,7 @@ fn render_scalar_field_plot(
         },
     );
     let bitmap = BitMapElement::<_, RGBPixel>::with_owned_buffer(
-        (-half * cell, half * cell),
+        (left, -left),
         (bitmap_width, bitmap_height),
         heatmap_buffer,
     )
@@ -1526,6 +1649,7 @@ fn render_scalar_field_plot(
             .draw(&Rectangle::new([(0.0, v0), (1.0, v1)], color.filled()))?;
     }
 
+    root.present()?;
     Ok(())
 }
 
@@ -1594,6 +1718,37 @@ fn jet_colormap(t: f64) -> RGBColor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_off_axis_source_has_unit_response_with_nonzero_w() {
+        let config = ImagingConfig::new(32, 100.);
+        let step = (config.cell_size_arcsec / 3600.).to_radians();
+        let (l, m) = (11. * step, -8. * step);
+        let n = (1. - l * l - m * m).sqrt();
+        let vis: Vec<_> = (0..83)
+            .map(|i| {
+                let (u, v, w) = (
+                    (23 * i % 173) as f64 - 50.,
+                    (17 * i % 167) as f64 - 80.,
+                    1e5 + i as f64 * 1111.,
+                );
+                let (imag, real) = (-2. * PI * (u * l + v * m + w * (n - 1.))).sin_cos();
+                Visibility {
+                    u,
+                    v,
+                    w,
+                    real,
+                    imag,
+                    weight: i as f64 + 0.1,
+                    time: 0.,
+                }
+            })
+            .collect();
+        let result = perform_direct_imaging(&vis, &config).unwrap();
+        assert!((result.dirty_image[24 * 32 + 27] - 1.).abs() < 1e-12);
+        assert_eq!(result.dirty_beam[16 * 32 + 16], 1.);
+        assert!(parse_imaging_cli_options(&["direct".into(), "clean".into()]).is_err());
+    }
 
     #[test]
     fn phase_center_source_matches_the_weighted_psf() {

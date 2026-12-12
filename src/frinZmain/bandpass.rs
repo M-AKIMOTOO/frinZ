@@ -1,3 +1,5 @@
+use crate::plot_bitmap::PlotBitmap;
+use crate::png_compress::CompressQuality;
 use byteorder::{LittleEndian, ReadBytesExt};
 use ndarray::prelude::*;
 use num_complex::Complex;
@@ -5,7 +7,6 @@ use plotters::prelude::*;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 
-use crate::png_compress::{compress_png_with_mode, CompressQuality};
 use crate::utils::safe_arg;
 
 type C32 = Complex<f32>;
@@ -213,7 +214,9 @@ pub fn plot_bandpass_spectrum(
     }
 
     let output_file_path = path.with_extension("png"); // Change extension to png
-    let root = BitMapBackend::new(&output_file_path, (PLOT_WIDTH, PLOT_HEIGHT)).into_drawing_area();
+    let root = PlotBitmap::new(&output_file_path, (PLOT_WIDTH, PLOT_HEIGHT))
+        .with_legacy_compression(CompressQuality::Low)
+        .into_drawing_area();
     root.fill(&WHITE).map_err(to_io_error)?;
 
     let (upper, lower) = root.split_vertically(UPPER_PLOT_HEIGHT);
@@ -283,7 +286,6 @@ pub fn plot_bandpass_spectrum(
         .map_err(to_io_error)?;
 
     root.present().map_err(to_io_error)?;
-    compress_png_with_mode(&output_file_path, CompressQuality::Low);
     Ok(())
 }
 

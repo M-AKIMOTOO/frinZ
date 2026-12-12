@@ -1269,7 +1269,7 @@ dependencies = [
 
 [[package]]
 name = "frinZ"
-version = "5.6.2"
+version = "5.7.0"
 dependencies = [
  "anyhow",
  "astro",
@@ -1287,6 +1287,7 @@ dependencies = [
  "ndarray",
  "num-complex",
  "plotters",
+ "plotters-backend",
  "png 0.17.16",
  "rayon",
  "rfd",
@@ -1318,9 +1319,11 @@ dependencies = [
  "num-complex",
  "plotters",
  "png 0.17.16",
+ "rayon",
  "rustfft",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

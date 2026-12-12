@@ -1,16 +1,13 @@
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use clap::{CommandFactory, Parser};
+use diagnostics::DiagnosticsArgs;
 use std::path::PathBuf;
+use std::time::Instant;
 
+mod diagnostics;
 mod known_pulsar;
 mod shared;
 mod unknown_pulsar;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ModeKind {
-    Known,
-    Unknown,
-}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -28,8 +25,9 @@ enum ModeKind {
   周期既知、DM 既知で解析:\n\
     pulsar_gating --input data/example.cor --period 0.714520 --dm 26.833 --bins 256\n\
 \n\
-  振幅しきい値を明示指定して探索:\n\
-    pulsar_gating --input data/example.cor --amp-threshold 0.020"
+  周期・DM を振ってゲートの変動と固定ゲートの時間変動を計算:\n\
+    pulsar_gating --input data/example.cor --period 0.714520 --dm 26.833 \\\n\
+      --period-grid 0.7144:0.7146:9 --dm-grid 20:34:8 --noise-block-seconds 30"
 )]
 struct Cli {
     /// 入力する .cor ファイルのパス
@@ -57,10 +55,14 @@ struct Cli {
         long,
         value_name = "DM",
         help = "周波数チャネル間の遅延を補正するための分散測定量（任意指定）。",
-        long_help = "周波数チャネル毎に発生する分散遅延を補正するための分散測定量 DM（pc cm^-3）です。\n\
-        既知モードでは指定することで遅延補正を行います。未知モードでは自動推定を行うため通常は指定しません。"
+        long_help = "周波数チャネル間の分散遅延を補正する DM（pc cm^-3）です。周期探索時にも固定値として使用します。\n\
+        周期・DM の両方を省略すると探索します。周期だけを指定すると DM 補正を省略します。"
     )]
     dm: Option<f64>,
+
+    /// 指定された周期に対して DM を探索する。
+    #[arg(long, requires = "period", conflicts_with = "dm")]
+    estimate_dm: bool,
 
     /// 折り畳み時の位相ビン数 [-]
     #[arg(
@@ -121,6 +123,9 @@ struct Cli {
         このオプションを指定すると、詳細な中間生成物（CSV/PNG）も出力します。"
     )]
     full_output: bool,
+
+    #[command(flatten)]
+    diagnostics: DiagnosticsArgs,
 }
 
 fn main() -> Result<()> {
@@ -134,19 +139,23 @@ fn main() -> Result<()> {
         input,
         period,
         dm,
+        estimate_dm,
         bins,
         skip,
         length,
         on_duty,
         amp_threshold,
         full_output,
+        diagnostics,
     } = cli;
+    diagnostics.validate(on_duty)?;
+    let start = Instant::now();
 
-    match determine_mode(period, dm)? {
-        ModeKind::Known => {
+    match period {
+        Some(period) => {
             let args = known_pulsar::KnownArgs {
                 input,
-                period: period.expect("mode already validated"),
+                period,
                 dm,
                 bins,
                 skip,
@@ -154,11 +163,12 @@ fn main() -> Result<()> {
                 on_duty,
                 full_output,
             };
-            known_pulsar::run(args)
+            known_pulsar::run(args, estimate_dm, diagnostics)
         }
-        ModeKind::Unknown => {
+        None => {
             let args = unknown_pulsar::UnknownArgs {
                 input,
+                dm,
                 bins,
                 skip,
                 length,
@@ -166,21 +176,14 @@ fn main() -> Result<()> {
                 amp_threshold,
                 full_output,
             };
-            unknown_pulsar::run(args)
+            unknown_pulsar::run(args, diagnostics)
         }
-    }
-}
-
-fn determine_mode(period: Option<f64>, dm: Option<f64>) -> Result<ModeKind> {
-    if period.is_some() {
-        return Ok(ModeKind::Known);
-    }
-    if dm.is_some() {
-        return Err(anyhow!(
-            "--dm を指定する場合は --period も併せて入力してください（未知モードでは指定しません）。"
-        ));
-    }
-    Ok(ModeKind::Unknown)
+    }?;
+    eprintln!(
+        "[pulsar_gating] Finished in {:.2} s",
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -188,21 +191,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn determine_mode_routes_periodless_input_to_unknown() {
-        assert_eq!(determine_mode(None, None).unwrap(), ModeKind::Unknown);
-    }
-
-    #[test]
-    fn determine_mode_routes_period_input_to_known() {
-        assert_eq!(determine_mode(Some(1.234), None).unwrap(), ModeKind::Known);
-        assert_eq!(
-            determine_mode(Some(1.234), Some(12.0)).unwrap(),
-            ModeKind::Known
+    fn cli_supports_either_parameter_known() {
+        let cli = Cli::try_parse_from(["pulsar_gating", "--input", "x.cor", "--dm", "12"]).unwrap();
+        assert_eq!((cli.period, cli.dm), (None, Some(12.0)));
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["pulsar_gating", "--input", "x.cor"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&["--estimate-dm"]).is_err());
+        assert!(
+            parse(&["--period", "0.714", "--estimate-dm"])
+                .unwrap()
+                .estimate_dm
         );
-    }
-
-    #[test]
-    fn determine_mode_rejects_dm_without_period() {
-        assert!(determine_mode(None, Some(12.0)).is_err());
+        assert!(parse(&["--period", "0.714", "--estimate-dm", "--dm", "12"]).is_err());
     }
 }

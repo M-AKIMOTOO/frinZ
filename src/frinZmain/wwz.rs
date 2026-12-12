@@ -2,7 +2,8 @@ use crate::args::Args;
 use crate::npy_output::{NamedNpz, NpyMeta};
 use crate::output::{generate_output_names, insert_product_before_processing_suffixes};
 use crate::plot::rasterize_rgb_grid_on_axes;
-use crate::png_compress::{compress_png_with_mode, CompressQuality};
+use crate::plot_bitmap::PlotBitmap;
+use crate::png_compress::CompressQuality;
 use crate::processing::ProcessResult;
 use crate::utils;
 use nalgebra::{Matrix3, Vector3};
@@ -113,30 +114,29 @@ pub fn write_wwz_outputs(
                         result,
                     )?;
                 }
-                plot_wwz_heatmap(
-                    &output_dir,
-                    &base_filename,
-                    &current_series,
-                    &transform,
-                    result,
+                // All three views use the same color range and [frequency, time] grid.
+                let heatmap = WwzHeatmap {
+                    max_power: robust_color_max(transform.wwz.iter().copied()).max(1e-12),
+                    values: transform.wwz.t().iter().copied().collect(),
+                    time_edges: cell_edges(&transform.tau),
+                    period_edges: positive_cell_edges(&transform.period),
+                };
+                let axes = [
                     WwzYAxis::PeriodLinear,
-                )?;
-                plot_wwz_heatmap(
-                    &output_dir,
-                    &base_filename,
-                    &current_series,
-                    &transform,
-                    result,
                     WwzYAxis::PeriodLog,
-                )?;
-                plot_wwz_heatmap(
-                    &output_dir,
-                    &base_filename,
-                    &current_series,
-                    &transform,
-                    result,
                     WwzYAxis::FrequencyLinear,
-                )?;
+                ];
+                crate::plot::render_batch(&axes, |&axis| {
+                    plot_wwz_heatmap(
+                        &output_dir,
+                        &base_filename,
+                        &current_series,
+                        &transform,
+                        result,
+                        axis,
+                        &heatmap,
+                    )
+                })?;
                 wrote_any = true;
             }
             Err(err) => {
@@ -485,6 +485,13 @@ fn write_wwz_npz(
     Ok(())
 }
 
+struct WwzHeatmap {
+    values: Vec<f64>,
+    max_power: f64,
+    time_edges: Vec<f64>,
+    period_edges: Vec<f64>,
+}
+
 fn plot_wwz_heatmap(
     output_dir: &Path,
     base_filename: &str,
@@ -492,6 +499,7 @@ fn plot_wwz_heatmap(
     transform: &WwzTransform,
     result: &ProcessResult,
     y_axis: WwzYAxis,
+    heatmap: &WwzHeatmap,
 ) -> Result<(), Box<dyn Error>> {
     let axis_suffix = match y_axis {
         WwzYAxis::PeriodLinear => "period",
@@ -501,12 +509,14 @@ fn plot_wwz_heatmap(
     let product = format!("wwz_{}_{}", series.suffix, axis_suffix);
     let output_stem = insert_product_before_processing_suffixes(base_filename, &product);
     let output_path = output_dir.join(format!("{output_stem}.png"));
-    let root = BitMapBackend::new(&output_path, (1100, 760)).into_drawing_area();
+    let root = PlotBitmap::new(&output_path, (1100, 760))
+        .with_legacy_compression(CompressQuality::Low)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     let (heatmap_area, colorbar_area) = root.split_horizontally(940);
-    let x_edges = cell_edges(&transform.tau);
-    let period_edges = positive_cell_edges(&transform.period);
+    let x_edges = &heatmap.time_edges;
+    let max_power = heatmap.max_power;
     let x_min = x_edges
         .iter()
         .copied()
@@ -515,20 +525,17 @@ fn plot_wwz_heatmap(
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, |acc, value| acc.max(value));
-    let y_values = match y_axis {
-        WwzYAxis::PeriodLinear | WwzYAxis::PeriodLog => transform.period.clone(),
-        WwzYAxis::FrequencyLinear => transform
-            .period
-            .iter()
-            .map(|period| 1.0 / period.max(1e-12))
-            .collect(),
-    };
+    let frequency_edges;
     let y_edges = match y_axis {
-        WwzYAxis::PeriodLinear | WwzYAxis::PeriodLog => period_edges.clone(),
-        WwzYAxis::FrequencyLinear => period_edges
-            .iter()
-            .map(|period| 1.0 / period.max(1e-12))
-            .collect(),
+        WwzYAxis::PeriodLinear | WwzYAxis::PeriodLog => &heatmap.period_edges,
+        WwzYAxis::FrequencyLinear => {
+            frequency_edges = heatmap
+                .period_edges
+                .iter()
+                .map(|period| 1.0 / period.max(1e-12))
+                .collect::<Vec<_>>();
+            &frequency_edges
+        }
     };
     let y_min = y_edges
         .iter()
@@ -538,16 +545,6 @@ fn plot_wwz_heatmap(
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, |acc, value| acc.max(value));
-    let max_power = robust_color_max(transform.wwz.iter().copied()).max(1e-12);
-
-    // Array2 is indexed as [time, frequency], while the rasterizer uses
-    // row-major [vertical, horizontal] samples.
-    let mut heatmap_values = Vec::with_capacity(transform.tau.len() * y_values.len());
-    for freq_index in 0..y_values.len() {
-        for tau_index in 0..transform.tau.len() {
-            heatmap_values.push(transform.wwz[[tau_index, freq_index]]);
-        }
-    }
     let ridge_points = transform
         .tau
         .iter()
@@ -590,9 +587,9 @@ fn plot_wwz_heatmap(
             let heatmap_buffer = rasterize_rgb_grid_on_axes(
                 bitmap_width,
                 bitmap_height,
-                &x_edges,
-                &y_edges,
-                &heatmap_values,
+                x_edges,
+                y_edges,
+                &heatmap.values,
                 (x_min, x_max),
                 (y_min, y_max),
                 true,
@@ -645,9 +642,9 @@ fn plot_wwz_heatmap(
             let heatmap_buffer = rasterize_rgb_grid_on_axes(
                 bitmap_width,
                 bitmap_height,
-                &x_edges,
-                &y_edges,
-                &heatmap_values,
+                x_edges,
+                y_edges,
+                &heatmap.values,
                 (x_min, x_max),
                 (y_min, y_max),
                 false,
@@ -694,7 +691,6 @@ fn plot_wwz_heatmap(
     label_strip.draw(&Text::new("WWZ", (0, 0), ("sans-serif", 20).into_font()))?;
 
     root.present()?;
-    compress_png_with_mode(&output_path, CompressQuality::Low);
     Ok(())
 }
 

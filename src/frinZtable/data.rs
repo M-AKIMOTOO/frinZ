@@ -356,12 +356,14 @@ impl Table {
     }
 
     pub fn sources(&self) -> Vec<String> {
-        let mut sources: Vec<String> = (0..self.rows.len())
-            .map(|r| self.source(r).to_owned())
-            .collect();
-        sources.sort();
-        sources.dedup();
-        sources
+        let column = self.column("Source");
+        self.rows
+            .iter()
+            .map(|row| column.map_or("All rows", |c| row[c].as_str()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
     }
 
     pub fn view(&self, filter: &Filter, sort: Option<Sort>) -> Vec<usize> {
@@ -431,14 +433,14 @@ impl Table {
     }
 
     pub fn source_summaries(&self, rows: &[usize], column: usize) -> Vec<SourceSummary> {
-        let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for &r in rows {
-            groups.entry(self.source(r).to_owned()).or_default().push(r);
+            groups.entry(self.source(r)).or_default().push(r);
         }
         groups
             .into_iter()
             .map(|(source, group)| SourceSummary {
-                source,
+                source: source.to_owned(),
                 rows: group.len(),
                 statistics: self.statistics(&group, column),
             })

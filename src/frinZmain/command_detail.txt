@@ -124,8 +124,12 @@
   --rrange MIN MAX                   レート探索範囲
   --frange MIN MAX                   周波数探索/表示範囲（--frequency 用）
   --scan-correct <CSV>               start,integ,delay[samp],rate[Hz]
-  --spike34 <YAMAGU34_AUTO.cor>   YAMAGU34自己相関のspikeを検出し、spike間ごとのdelay/rate TSV、補正前後の周波数スペクトル TSV/PNG、積分周波数スペクトル位相に対する全帯域search後の頑健三次基線fit・spike間fit・raw/final residual・rate residualのfit/residual TSV/PNGを frinZ/spike34/ に出力する。fit_residual.png の第3段は三次基線を除いたspike区間の定数位相オフセットを示し、search rateから換算した等価時間ずれを注記する。phase_offset.tsvにも区間ごとの位相オフセット、時間ずれ、遅延傾斜、最終残差RMSを保存する。--delay を指定した場合は、そのdelayだけを全帯域に補正し、rateを補正せずに区間の等価時間オフセット位相だけを適用した before/after ヒートマップと、spike境界位相ジャンプのTSVも出力する。さらに全帯域--search補正後にspike間delayだけを補正した時間FFTレートスペクトル（-0.05～+0.05 Hz重ね描き）と、ピーク前後2点を含む5点上に凸二次fitのTSV/PNGを出力する。周波数スペクトルPNGは全帯域search前後の2系列と黒破線のspike位置を表示する。
-                                     spike34ファイルはYAMAGU34-YAMAGU34自己相関、inputとファイル名時刻yyyydddhhmmss一致、input基線にYAMAGU34を含むことを要求。
+  --spike34 <YAMAGU34_AUTO.cor>   全帯域のdelay/rateを補正した後、帯域に共通する時間位相変動を最大4次の多項式で除き、
+                                   積分スペクトルのチャンネル位相を揃える。弱いチャンネルは自己相関spikeで区切った
+                                   区間内で補間する。frinZ/spike34/ に実測の補正前後の時間位相、周波数スペクトル、
+                                   位相ヒートマップ、区間ごとのdelay/rateと位相fitの診断を出力する。
+                                   自己相関ファイルはYAMAGU34-YAMAGU34で、inputとファイル名時刻yyyydddhhmmssが
+                                   一致すること。inputの基線にはYAMAGU34を含める。
   --flagging time START END ...      時間スキップ
   --flagging pp START END ...        セクターをゼロ詰め
 
@@ -174,19 +178,33 @@
        出力は *_folding_profile.png, *_folding_summary.txt。--npz 指定時は pulse_phase_turn/profile/count_sample/on_bin_bool を含む *_folding.npz を保存。
   --multi-sideband C_COR C_BP C_DELAY X_COR X_BP X_DELAY
        BP に -1 を入れると当該バンド BP 無効化。
-  --fringe-rate-map key[:val]...
+  --measure-point L_MAS M_MAS
+       初期位置（東、北の方向余弦を mas に換算）近傍の未分解・定常単一点源を測定。フリンジ探索を行わない。
+       --imaging との併用で複素ビジビリティに直接フィットする。画像生成は別に実行する。
+       --frmap [lag:N] との併用で N セクター離れた独立な対の位相差を使う（既定1）。
+       --in-beam との併用では同時刻・同一基線・同一周波数の別位相中心 --reference-cor REF.cor が必須。
+       --reference-cor は3モードで指定可能。位相中心上の強い未分解基準源を仮定し、強度比を返す。
+       --point-channel CH は元の0始まりのチャンネル番号。省略時は DC と除外帯域を除く全帯域。
+       --point-blocks N はジャックナイフの時間区間数（4〜64、既定12）。統計誤差と共分散を *_point*.json に出力。
+       --length は選択するセクター数。複数窓の場合は --loop も指定する。--search・画像用オプションとの併用不可。
+       強度は入力相関値または基準源との比。系統誤差と絶対フラックス較正は含まない。docs/point-measurements.md 参照。
+  --fringe-rate-map key[:val]...  （別名 --frmap、--fringe-rate-mapping）
        mode:cont|maser / range:<arcsec>|auto / grid:<64..4096>
        range:auto は最小投影基線に対する ±3λ/B_proj,min を mas 表示。
        delay-padding:1|2|4|8（既定4）/ snr:<f> / max-peaks:<n>。
        cont モードは既定30秒区間の複素delay/rate mapを幾何位相整合して積算。
        欠測やフラグで区間を分割。maser モードの位置換算は検出チャンネルの実周波数を使用。
        cont モードは rate 8倍以上・delay 既定4倍のFFT格子を使用。
+       cont の snr は（最大値−中央値）/(1.4826 MAD) の表示しきい値（既定5）。検出有意度ではない。
+       地図端のピーク、散らばりがない地図、しきい値未満では座標を表示しない。
   --imaging key[:val]...
        size:<px>(既定 256), cell:<arcsec>, clean:0|1, gain:<f>,
        threshold:<SNR>, iter:<n>。
        既定約30秒の連続区間を平均し、周波数ごとの u,v を使う狭視野近似。
        PSF の中心を1に正規化し、dirty image に同じ係数を適用。強度単位は入力のビジビリティに従う。
        clean:1 は成分と残差の和を出力。復元ビームは別途必要。
+       direct は全有効露出と非DCチャンネルの w 項を含む直接合成。計算量は画素数×ビジビリティ数。
+       偶数 size:2〜4096。clean・vis_snr・--search・--fft-rebin との併用不可。
   --dynamic-spectrum, --raw-visibility, --uv [0|1], --uptimeplot
        --raw-visibility は元データの heatmap を出力する。--delay/--rate（または高次Taylor補正）を指定した場合は、
        元データ図に加えて *_rawvis_corrected_delay_rate_heatmap_{amp|phase}.png も出力する。 --npz 指定時は *_rawvis.npz に freq、time_sec、phase、visibility を保存する。

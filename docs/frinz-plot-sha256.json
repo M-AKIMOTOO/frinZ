@@ -1,0 +1,1228 @@
+{
+  "binary_sha256": [
+    "0311807bacac4b3227719b6122012671bbf031e3e219c60b89b912c9b673e5d3",
+    "ad55c007ecb2c32751beb995a9006fa96d34137bdc79a33ff88b636eb8da639a"
+  ],
+  "input_sha256": {
+    "ORTN_GMRT1_2025134120143_J0953+0755_T64.cor": "0d26c947a16e6fbd7893119db56a9aca93236b5b53c58171fd5fb1dd69f02568",
+    "YAMAGU32_YAMAGU34_2026019025900_c.cor": "095b4a70bff4de5b647f6659cc3b31d5d8a7149e765d13e67f7281d38a3650cc",
+    "YAMAGU32_YAMAGU34_2026019025900_x.cor": "bf1b3903b4fc265c2a02b9c86a1e2fec3d72e8732bb31774c8663d640d434be4",
+    "YAMAGU32_YAMAGU34_2026155123000_c.cor": "00a3d6c84cf15f8eae10541a5cdafc219520f268622afb390eb306591117f9b8",
+    "YAMAGU34_YAMAGU34_2026155123000_c.cor": "f9e65aed2f240605898256b59700731c5f12e65f9ab928d28793d57305653b58"
+  },
+  "cases": {
+    "delay": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--plot"
+      ],
+      "ms": [
+        [
+          172.61,
+          181.483,
+          183.503,
+          186.854,
+          174.793
+        ],
+        [
+          36.328,
+          39.15,
+          37.106,
+          46.812,
+          46.219
+        ]
+      ],
+      "bytes": [
+        104756,
+        392232
+      ],
+      "rgb_sha256": {
+        "frinZ/fringe_graph/time_domain/len16s/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_delay_rate_search.png": [
+          1400,
+          1000,
+          "6cb209c85648d4c5cdd278e11b27c5e80d0aed0c5089519bebbff7732f52dc56"
+        ]
+      }
+    },
+    "frequency": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--plot",
+        "--frequency"
+      ],
+      "ms": [
+        [
+          184.33,
+          184.151,
+          188.205,
+          195.144,
+          182.113
+        ],
+        [
+          33.041,
+          34.978,
+          35.11,
+          34.602,
+          34.525
+        ]
+      ],
+      "bytes": [
+        146344,
+        414572
+      ],
+      "rgb_sha256": {
+        "frinZ/fringe_graph/freq_domain/len16s/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_freq_rate_search.png": [
+          1400,
+          1000,
+          "b8c636c35688fb696cc9dd212441326fcffe4a6b0ec42f04bf722e8f9d4737b4"
+        ]
+      }
+    },
+    "loop": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--plot",
+        "--loop",
+        "5",
+        "--length",
+        "32"
+      ],
+      "ms": [
+        [
+          787.251,
+          786.366,
+          771.987,
+          806.634,
+          787.275
+        ],
+        [
+          87.834,
+          91.491,
+          95.236,
+          96.921,
+          87.168
+        ]
+      ],
+      "bytes": [
+        517490,
+        1953119
+      ],
+      "rgb_sha256": {
+        "frinZ/fringe_graph/time_domain/len32s/YAMAGU32_YAMAGU34_2026019025900_x_x_len32s_delay_rate_search.png": [
+          1400,
+          1000,
+          "234d74bd85d825ca6f6a349bc0b05bb1cd08f7a5f4dc16760d931a30adca06a4"
+        ],
+        "frinZ/fringe_graph/time_domain/len32s/YAMAGU32_YAMAGU34_2026019025932_x_x_len32s_delay_rate_search.png": [
+          1400,
+          1000,
+          "1fb1dd4642638bec7ba6314bf287b22dc7f0c38e8b689c4ba97c1a3f3ce18bda"
+        ],
+        "frinZ/fringe_graph/time_domain/len32s/YAMAGU32_YAMAGU34_2026019030004_x_x_len32s_delay_rate_search.png": [
+          1400,
+          1000,
+          "bb925e6ebb7d5f9cb1a945ae4acdc32ad0f406af69cb41e250d56572d69b058b"
+        ],
+        "frinZ/fringe_graph/time_domain/len32s/YAMAGU32_YAMAGU34_2026019030036_x_x_len32s_delay_rate_search.png": [
+          1400,
+          1000,
+          "2a4af26924cd1c023bb703e8f5b26f887a0fd87ec553e392186108e7658d4992"
+        ],
+        "frinZ/fringe_graph/time_domain/len32s/YAMAGU32_YAMAGU34_2026019030108_x_x_len32s_delay_rate_search.png": [
+          1400,
+          1000,
+          "cf7442d75f88e28a5b4b2e14553fd8571a14bce1d4211e252978ed4a8fd7bc7e"
+        ]
+      }
+    },
+    "dynamic": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--dynamic-spectrum"
+      ],
+      "ms": [
+        [
+          156.795,
+          168.908,
+          154.758,
+          167.056,
+          158.109
+        ],
+        [
+          32.552,
+          43.417,
+          33.804,
+          41.038,
+          32.369
+        ]
+      ],
+      "bytes": [
+        75358,
+        223221
+      ],
+      "rgb_sha256": {
+        "frinZ/dynamic_spectrum/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_dynamic_spectrum_frequency.png": [
+          1200,
+          1000,
+          "e8551bc339e286feaab2d5790e50ccd20d56490c60ee99a4dc404babf431adf7"
+        ],
+        "frinZ/dynamic_spectrum/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_dynamic_spectrum_time_lag.png": [
+          1200,
+          600,
+          "0d0d4eaeb47ad6934114cd0353a0644a3a290b0e33f833bd8caee3858616fc2b"
+        ]
+      }
+    },
+    "raw": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--raw-visibility"
+      ],
+      "ms": [
+        [
+          139.596,
+          144.296,
+          139.305,
+          139.575,
+          136.309
+        ],
+        [
+          35.974,
+          40.154,
+          33.17,
+          40.998,
+          35.3
+        ]
+      ],
+      "bytes": [
+        343679,
+        911165
+      ],
+      "rgb_sha256": {
+        "frinZ/rawvis/YAMAGU32_YAMAGU34_2026019025900_x_rawvis_heatmap_amp.png": [
+          915,
+          576,
+          "636a2d735732c2cb72ef042043dd487cc6e531f9e1db1900d68a4d8d93dd5c97"
+        ],
+        "frinZ/rawvis/YAMAGU32_YAMAGU34_2026019025900_x_rawvis_heatmap_phase.png": [
+          915,
+          576,
+          "305355a0f0ff396b2665a26d2476a3b3254f6987740bb6b1c6c053de587ccf74"
+        ]
+      }
+    },
+    "rfi": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--rfi",
+        "histogram",
+        "count:2",
+        "bins:64"
+      ],
+      "ms": [
+        [
+          872.777,
+          870.32,
+          883.617,
+          858.778,
+          895.852
+        ],
+        [
+          116.593,
+          126.561,
+          107.954,
+          120.075,
+          111.342
+        ]
+      ],
+      "bytes": [
+        413557,
+        2284596
+      ],
+      "rgb_sha256": {
+        "frinZ/rfi/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_rfi_hist.png": [
+          1600,
+          1000,
+          "41027da5964ea9d5e312c02cc37dbec49dd9fbdd6af86cb3858e7258beb1c776"
+        ],
+        "frinZ/rfi/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_rfi_hist_delay_rate.png": [
+          1850,
+          1300,
+          "ffdd08ec9a58ca987d63607ad84de194359f3c8a173faf7e11eebdb094d0ce6e"
+        ],
+        "frinZ/rfi/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_rfi_hist_imshow.png": [
+          1500,
+          900,
+          "0a2490854fbb53b489488f0b4afd98a88eb08551d40a96a22cb608a925f73049"
+        ],
+        "frinZ/rfi/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_rfi_hist_imshow_rfi.png": [
+          1500,
+          900,
+          "e65838697ba1899e7ddd4c8d8d378ec7be7cbd0f7cd6d4c3224f5202c3715355"
+        ],
+        "frinZ/rfi/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_rfi_hist_linear.png": [
+          1280,
+          800,
+          "dc07a8b123a7aaa897dffbacfbc2cd54f1a5d1ab946b599634889d91edbb8cd3"
+        ],
+        "frinZ/rfi/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_rfi_hist_logx.png": [
+          1280,
+          800,
+          "0cd710a20d95ed68e3b71cb399ca5baf56295d1c80df1cdb33517b6b5ceaa680"
+        ],
+        "frinZ/rfi/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_rfi_hist_logxy.png": [
+          1280,
+          800,
+          "04ac8705e5ffd29089ef6b8e477ead3f257ecd5065e34bd47ac454afdbf877c1"
+        ],
+        "frinZ/rfi/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_rfi_hist_logy.png": [
+          1280,
+          800,
+          "7d911c9eca361246e66317bb97465d0ea06b047518da0601e60feadf0fe7b148"
+        ]
+      }
+    },
+    "spectrum": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--spectrum"
+      ],
+      "ms": [
+        [
+          100.953,
+          100.274,
+          102.969,
+          101.076,
+          104.161
+        ],
+        [
+          28.366,
+          33.237,
+          37.645,
+          36.311,
+          29.611
+        ]
+      ],
+      "bytes": [
+        59579,
+        114676
+      ],
+      "rgb_sha256": {
+        "frinZ/spectrum/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_spectrum.png": [
+          800,
+          600,
+          "187035f8d75d1231c18d8dc6584140380b4139be3664ae2850602fe30494d5e0"
+        ]
+      }
+    },
+    "add": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--add-plot",
+        "--loop",
+        "5"
+      ],
+      "ms": [
+        [
+          132.265,
+          141.752,
+          139.564,
+          148.069,
+          140.023
+        ],
+        [
+          33.77,
+          43.107,
+          36.571,
+          37.909,
+          33.585
+        ]
+      ],
+      "bytes": [
+        68598,
+        316079
+      ],
+      "rgb_sha256": {
+        "frinZ/add_plot/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_amp.png": [
+          900,
+          600,
+          "c8bb2bbd51a62a68d5796df719abbb3f30c95d0966a56f1539b67e5170ca9be8"
+        ],
+        "frinZ/add_plot/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_noise.png": [
+          900,
+          600,
+          "c949595df4329f827ef695aa2314160b26a8c390d9c9dc1461b705ef106a440c"
+        ],
+        "frinZ/add_plot/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_phase.png": [
+          900,
+          600,
+          "ed92ed925911c71e84aa7bd3cee761c156c221694c260233adc8bd049470aca2"
+        ],
+        "frinZ/add_plot/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_phase_unwrapped.png": [
+          900,
+          600,
+          "c09918df15051a69bbec190a98a27e66c653e50d000a4a1097fbc2353e675202"
+        ],
+        "frinZ/add_plot/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_resdelay.png": [
+          900,
+          600,
+          "921335e3a4384c2818c7761a0407dc0f9e7f9c62149c9ce93725f0045d61c105"
+        ],
+        "frinZ/add_plot/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_resrate.png": [
+          900,
+          600,
+          "fa290347efdc1d1f8b51c15a9ea2dc40cdc67dc043016b1da074a32e6edc3bb5"
+        ],
+        "frinZ/add_plot/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_snr.png": [
+          900,
+          600,
+          "c397e7ff7c9fe2476a8b6a739ec323629e9607d3a6e1113fa057d624207669a1"
+        ]
+      }
+    },
+    "bandpass": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--bandpass-table"
+      ],
+      "ms": [
+        [
+          101.281,
+          97.343,
+          101.033,
+          101.446,
+          100.572
+        ],
+        [
+          27.915,
+          27.994,
+          26.969,
+          26.481,
+          29.897
+        ]
+      ],
+      "bytes": [
+        59630,
+        138789
+      ],
+      "rgb_sha256": {
+        "frinZ/bptable/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_bptable.png": [
+          800,
+          600,
+          "9aea89e419c1ff8b1719c3c33b476995ed3a10c56408d3f3926d0ad30b5a382d"
+        ]
+      }
+    },
+    "allan": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--allan-deviance",
+        "--loop",
+        "5"
+      ],
+      "ms": [
+        [
+          51.959,
+          50.928,
+          55.527,
+          58.403,
+          54.531
+        ],
+        [
+          24.934,
+          25.589,
+          27.504,
+          26.71,
+          23.494
+        ]
+      ],
+      "bytes": [
+        5904,
+        28996
+      ],
+      "rgb_sha256": {
+        "frinZ/allan_deviance/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_2016+386_allan.png": [
+          900,
+          600,
+          "3921d043839ef018a94ae11cabababd070488e69e639ad518bac0b390023a218"
+        ]
+      }
+    },
+    "wwz": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--wwz",
+        "--loop",
+        "15"
+      ],
+      "ms": [
+        [
+          440.782,
+          466.509,
+          455.494,
+          453.018,
+          432.108
+        ],
+        [
+          61.245,
+          64.709,
+          53.542,
+          66.383,
+          56.52
+        ]
+      ],
+      "bytes": [
+        158216,
+        476103
+      ],
+      "rgb_sha256": {
+        "frinZ/wwz/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_wwz_amp_freq.png": [
+          1100,
+          760,
+          "3f3a54308185bd678d60f652bc5f261bc7600c4b98161336440026445b739eb3"
+        ],
+        "frinZ/wwz/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_wwz_amp_logperiod.png": [
+          1100,
+          760,
+          "f343eb1b1512be9925a9d4fd3b90bb2524fbaa3edb3a1a252d9af08948870bee"
+        ],
+        "frinZ/wwz/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_wwz_amp_period.png": [
+          1100,
+          760,
+          "19ca64c744c6f2fc91bf776a97f7412fc53cc3a264cbb2066ff8a98079670bbb"
+        ],
+        "frinZ/wwz/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_wwz_phase_unwrapped_freq.png": [
+          1100,
+          760,
+          "41f3d90bc7532aada65710eb6aa328d6f4df1ab7f1585d3edfe32588d8648252"
+        ],
+        "frinZ/wwz/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_wwz_phase_unwrapped_logperiod.png": [
+          1100,
+          760,
+          "2742476cac55f5937c6eaa3486976052a7587b1243e70d67e8d0f63d563a1ac7"
+        ],
+        "frinZ/wwz/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_wwz_phase_unwrapped_period.png": [
+          1100,
+          760,
+          "0940dc336de04193fa154e4fda9b8020dbca2054b8ca1711abb7e4533e5d958e"
+        ]
+      }
+    },
+    "uv": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--uv",
+        "1"
+      ],
+      "ms": [
+        [
+          29.047,
+          36.359,
+          38.579,
+          27.016,
+          27.739
+        ],
+        [
+          28.361,
+          26.033,
+          35.681,
+          29.244,
+          29.179
+        ]
+      ],
+      "bytes": [
+        1162455,
+        148945
+      ],
+      "rgb_sha256": {
+        "frinZ/uv/YAMAGU32_YAMAGU34_2026019025900_x_uv.png": [
+          1500,
+          600,
+          "f5c83afa22da6fa97cd98853be6ea0f707ce5c3e9236fa51173a3b166bf7c03c"
+        ]
+      }
+    },
+    "maser": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--maser",
+        "off:linear",
+        "band:10-100"
+      ],
+      "ms": [
+        [
+          335.096,
+          354.975,
+          339.919,
+          340.186,
+          341.019
+        ],
+        [
+          37.506,
+          44.303,
+          36.59,
+          42.353,
+          41.433
+        ]
+      ],
+      "bytes": [
+        166836,
+        591815
+      ],
+      "rgb_sha256": {
+        "frinZ/maser/YAMAGU32_YAMAGU34_2026019025900_x_maser_Vlsr1.png": [
+          1200,
+          700,
+          "ede837bae938d49a6400619b9307b288acb94640e898702103ec5c5dba81bd74"
+        ],
+        "frinZ/maser/YAMAGU32_YAMAGU34_2026019025900_x_maser_Vlsr2.png": [
+          1200,
+          700,
+          "64eba5a0ed002d0bd49f0d72d08254341e6705481f0d77d961aab6bf90d6f171"
+        ],
+        "frinZ/maser/YAMAGU32_YAMAGU34_2026019025900_x_maser_onoff.png": [
+          1200,
+          700,
+          "c4a42d44ea5eb540cb3238428d5deaa2554b2522e8f5027376c56640fd61b384"
+        ],
+        "frinZ/maser/YAMAGU32_YAMAGU34_2026019025900_x_maser_subt.png": [
+          1200,
+          700,
+          "ec0244bd97fbd886f2ae2907043b5b6a191450ec18443400e2e140c32a8283ed"
+        ]
+      }
+    },
+    "fold": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--folding",
+        "period:4"
+      ],
+      "ms": [
+        [
+          99.482,
+          100.956,
+          97.914,
+          98.976,
+          103.781
+        ],
+        [
+          28.814,
+          29.435,
+          28.59,
+          25.985,
+          29.278
+        ]
+      ],
+      "bytes": [
+        24683,
+        150171
+      ],
+      "rgb_sha256": {
+        "frinZ/folding/YAMAGU32_YAMAGU34_2026019025900_x_folding_profile.png": [
+          1280,
+          720,
+          "63d6653f65e37f9df7d2cc69830731d65f537407696b11a3a1c3a623d1973ce1"
+        ]
+      }
+    },
+    "uptime": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--uptimeplot"
+      ],
+      "ms": [
+        [
+          92.548,
+          107.136,
+          93.031,
+          94.161,
+          92.271
+        ],
+        [
+          27.425,
+          29.904,
+          29.171,
+          35.616,
+          26.025
+        ]
+      ],
+      "bytes": [
+        28131,
+        148939
+      ],
+      "rgb_sha256": {
+        "frinZ/uptime/YAMAGU32_YAMAGU34_2026019025900_x_uptime.png": [
+          1400,
+          900,
+          "c01f9cb16d39c5c096483189884e4d80e4076e52d0ef8e63867e7461b9679c74"
+        ]
+      }
+    },
+    "imaging": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--imaging"
+      ],
+      "ms": [
+        [
+          45.132,
+          46.079,
+          57.106,
+          51.942,
+          49.491
+        ],
+        [
+          43.005,
+          41.603,
+          41.397,
+          40.918,
+          42.159
+        ]
+      ],
+      "bytes": [
+        517308,
+        523177
+      ],
+      "rgb_sha256": {
+        "frinZ/imaging/YAMAGU32_YAMAGU34_2026019025900_x_dirty.png": [
+          1120,
+          928,
+          "3b2917f0c4d12630cd571d9bf2da05fcc7dae98c2815932ce3310c0b56a7d209"
+        ],
+        "frinZ/imaging/YAMAGU32_YAMAGU34_2026019025900_x_dirty_beam.png": [
+          1120,
+          928,
+          "d342d2d19f7f581c16cd3ae46a337fc52f56caa058cfcff6b28943e340eba4d3"
+        ]
+      }
+    },
+    "frmap": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--fringe-rate-map"
+      ],
+      "ms": [
+        [
+          379.596,
+          375.186,
+          369.351,
+          373.462,
+          377.303
+        ],
+        [
+          172.351,
+          180.938,
+          181.031,
+          180.16,
+          179.656
+        ]
+      ],
+      "bytes": [
+        333477,
+        1271690
+      ],
+      "rgb_sha256": {
+        "frinZ/frmap/YAMAGU32_YAMAGU34_2026019025900_x_beam.png": [
+          1024,
+          800,
+          "26ef1e26a447d7b1807eb1f92aca546d572f9e73c8f5128faa555478c2e7e70c"
+        ],
+        "frinZ/frmap/YAMAGU32_YAMAGU34_2026019025900_x_frmap.png": [
+          1024,
+          800,
+          "07747afcd31e6d31949c8e6b3f13703a7ae1e17d9664d2bc20b77d0ad6e3d2f5"
+        ],
+        "frinZ/frmap/YAMAGU32_YAMAGU34_2026019025900_x_frmap_peak.png": [
+          1000,
+          700,
+          "c188d04967bc8ddc2e73802b449988bd56c6086b68915a006f9d3e5ce596efcd"
+        ],
+        "frinZ/frmap/YAMAGU32_YAMAGU34_2026019025900_x_uv.png": [
+          800,
+          800,
+          "34740f5b0cd49fa29d3a0b2fddfadb88649e96e9747639d2b60e3cda916695bd"
+        ]
+      }
+    },
+    "cumulate": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--cumulate",
+        "2"
+      ],
+      "ms": [
+        [
+          310.984,
+          334.073,
+          316.802,
+          316.972,
+          294.737
+        ],
+        [
+          168.247,
+          174.77,
+          169.053,
+          158.943,
+          149.619
+        ]
+      ],
+      "bytes": [
+        89052,
+        421429
+      ],
+      "rgb_sha256": {
+        "frinZ/cumulate/len2s/YAMAGU32_YAMAGU34_2026019025900_x_x_len2s_2016+386_cumulate2.png": [
+          900,
+          600,
+          "8c69273f540301c75dae95186b31a0e935e1f55177fc8cd07b4fc3d296dced9d"
+        ],
+        "frinZ/cumulate/len2s/YAMAGU32_YAMAGU34_2026019025900_x_x_len2s_cumulate_amp.png": [
+          900,
+          600,
+          "59cc1777b3c3622b2744aad1fe024fd0a79eb78a8799616dd6096f9a20c3c266"
+        ],
+        "frinZ/cumulate/len2s/YAMAGU32_YAMAGU34_2026019025900_x_x_len2s_cumulate_noise.png": [
+          900,
+          600,
+          "c6c4fec2d576c204ecea85333046d69aa91047ddde2cb6c63cc6ac1520513f0d"
+        ],
+        "frinZ/cumulate/len2s/YAMAGU32_YAMAGU34_2026019025900_x_x_len2s_cumulate_phase.png": [
+          900,
+          600,
+          "b1af5edfdc370a26a5ed7989562a8afc4c43d04493ee5c5416159335fa618d3d"
+        ],
+        "frinZ/cumulate/len2s/YAMAGU32_YAMAGU34_2026019025900_x_x_len2s_cumulate_phase_unwrapped.png": [
+          900,
+          600,
+          "9763d6dd27e99c6199db9abb3845c7a8d7bfbb62a37691dec6f4187759c85387"
+        ],
+        "frinZ/cumulate/len2s/YAMAGU32_YAMAGU34_2026019025900_x_x_len2s_cumulate_resdelay.png": [
+          900,
+          600,
+          "ac7eb03095c277e038c2e761f41385323bdfa8fc391996470b7a2ddb66bc3380"
+        ],
+        "frinZ/cumulate/len2s/YAMAGU32_YAMAGU34_2026019025900_x_x_len2s_cumulate_resrate.png": [
+          900,
+          600,
+          "c92ae13e595d08152bc0cb1218c7fad71890aeaa4beafcd4e7165bb358ba6f2c"
+        ],
+        "frinZ/cumulate/len2s/YAMAGU32_YAMAGU34_2026019025900_x_x_len2s_cumulate_snr.png": [
+          900,
+          600,
+          "e208c80635b290040aa44ccdcc0fb724ef07a84c7bf795fc70d7d7385becabad"
+        ]
+      }
+    },
+    "inbeam": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--in-beam"
+      ],
+      "ms": [
+        [
+          293.94,
+          297.312,
+          284.366,
+          297.059,
+          307.836
+        ],
+        [
+          73.561,
+          75.506,
+          71.327,
+          77.99,
+          74.201
+        ]
+      ],
+      "bytes": [
+        590625,
+        868685
+      ],
+      "rgb_sha256": {
+        "frinZ/inbeamVLBI/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_amp_inbeam.png": [
+          900,
+          600,
+          "178fbaa74467da7141df288748fe2ff9780150ac7101c09c93e0cb82406940d7"
+        ],
+        "frinZ/inbeamVLBI/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_delay_rate_search_inbeam.png": [
+          1400,
+          1000,
+          "cb595bf42362382d25589112d42ca24165896aed16a279025ecb193af93f70ad"
+        ],
+        "frinZ/inbeamVLBI/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_noise_inbeam.png": [
+          900,
+          600,
+          "8074a01222f8a0c173c00dd4cfdb07f301ff293af80339e766cc3d363fd92a81"
+        ],
+        "frinZ/inbeamVLBI/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_phase_inbeam.png": [
+          900,
+          600,
+          "1bba83a5c6490850d532b23b0331b3031b3a3e64453625712c1cbc033131d28e"
+        ],
+        "frinZ/inbeamVLBI/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_phase_unwrapped_inbeam.png": [
+          900,
+          600,
+          "e596a163e0feb76dc99ca3c279d379d09f1283b90221194be189ac094dff9f88"
+        ],
+        "frinZ/inbeamVLBI/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_resdelay_inbeam.png": [
+          900,
+          600,
+          "ed05edf6d938fbed7c2e79daa48b574964244cac8e702db8ae8e9072a414452b"
+        ],
+        "frinZ/inbeamVLBI/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_resrate_inbeam.png": [
+          900,
+          600,
+          "732e744d04f5d723a8e815241cb27c5f5b37b9e7bdd4482718409e8c6f304e57"
+        ],
+        "frinZ/inbeamVLBI/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_snr_inbeam.png": [
+          900,
+          600,
+          "bd2ef86ad3c24fe92631b3379cd4586120cb35d4bbb4f6f6f9d5581b791e52ae"
+        ]
+      }
+    },
+    "acel": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--search",
+        "acel",
+        "--loop",
+        "5"
+      ],
+      "ms": [
+        [
+          162.394,
+          166.486,
+          166.449,
+          168.641,
+          163.913
+        ],
+        [
+          32.989,
+          35.525,
+          32.868,
+          33.199,
+          34.042
+        ]
+      ],
+      "bytes": [
+        55954,
+        212616
+      ],
+      "rgb_sha256": {
+        "frinZ/acel_search/YAMAGU32_YAMAGU34_2026019025900_x_step1_phase.png": [
+          900,
+          600,
+          "dc40ea810c97ecab59699ab76db5a7ae9f1a305c8e3839c7d9fe34af8831acbd"
+        ],
+        "frinZ/acel_search/YAMAGU32_YAMAGU34_2026019025900_x_step1_res_delay.png": [
+          900,
+          600,
+          "8d3c737d9091d8588fd86664c72a8fbd75696f150b1aae2caa8e735ff2ed0646"
+        ],
+        "frinZ/acel_search/YAMAGU32_YAMAGU34_2026019025900_x_step1_res_rate.png": [
+          900,
+          600,
+          "db21993f595a784c79a964657859f5a21fc7283176235748d477cbd4d764a0ea"
+        ]
+      }
+    },
+    "mask": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "--length",
+        "16",
+        "--plot",
+        "--drange",
+        "-4",
+        "4",
+        "--rrange",
+        "-0.1",
+        "0.1",
+        "--mask",
+        "1",
+        "2",
+        "0",
+        "0.1"
+      ],
+      "ms": [
+        [
+          174.536,
+          174.227,
+          172.984,
+          180.279,
+          171.428
+        ],
+        [
+          38.29,
+          36.009,
+          35.987,
+          37.399,
+          37.47
+        ]
+      ],
+      "bytes": [
+        88877,
+        414410
+      ],
+      "rgb_sha256": {
+        "frinZ/fringe_graph/time_domain/len16s/YAMAGU32_YAMAGU34_2026019025900_x_x_len16s_delay_rate_search.png": [
+          1400,
+          1000,
+          "5fe855ea02caa64caffa9ebfccccb9714be392bddc312b2f893a0b5b3eb9b1d9"
+        ]
+      }
+    },
+    "raw_long": {
+      "args": [
+        "--input",
+        "ORTN_GMRT1_2025134120143_J0953+0755_T64.cor",
+        "--length",
+        "4096",
+        "--raw-visibility"
+      ],
+      "ms": [
+        [
+          295.172,
+          295.208,
+          304.472,
+          300.12,
+          294.682
+        ],
+        [
+          53.168,
+          57.89,
+          59.446,
+          57.421,
+          53.726
+        ]
+      ],
+      "bytes": [
+        218510,
+        642973
+      ],
+      "rgb_sha256": {
+        "frinZ/rawvis/ORTN_GMRT1_2025134120143_J0953+0755_T64_rawvis_heatmap_amp.png": [
+          915,
+          576,
+          "242ba418fb4eadf3c8339907807662ae598350f64e765905aae12eb3afb1b50a"
+        ],
+        "frinZ/rawvis/ORTN_GMRT1_2025134120143_J0953+0755_T64_rawvis_heatmap_phase.png": [
+          915,
+          576,
+          "9208a53c68f59266a92888ccbff7ab0b7fe1dfd7027103b2484abe3b285bf2c4"
+        ]
+      }
+    },
+    "spike": {
+      "args": [
+        "--input",
+        "YAMAGU32_YAMAGU34_2026155123000_c.cor",
+        "--length",
+        "16",
+        "--spike34",
+        "YAMAGU34_YAMAGU34_2026155123000_c.cor"
+      ],
+      "ms": [
+        [
+          756.939,
+          791.494,
+          754.226,
+          751.294,
+          771.34
+        ],
+        [
+          162.512,
+          155.513,
+          158.362,
+          148.674,
+          151.315
+        ]
+      ],
+      "bytes": [
+        1603089,
+        3440319
+      ],
+      "rgb_sha256": {
+        "frinZ/spike34/YAMAGU32_YAMAGU34_2026155123000_c_spike34_delay_time_offset_phase_before_after.png": [
+          1400,
+          1120,
+          "fd972475ce49bc26c08dff192ca062b87dc45c799e74ba7b24d4e382d28567ce"
+        ],
+        "frinZ/spike34/YAMAGU32_YAMAGU34_2026155123000_c_spike34_fit_residual.png": [
+          1400,
+          1400,
+          "38c4ba65a4930d4f894af9cbef30ac2371db31f2a34bbf1358f2a01845fe54e5"
+        ],
+        "frinZ/spike34/YAMAGU32_YAMAGU34_2026155123000_c_spike34_rate_spectrum_search_corrected.png": [
+          1400,
+          900,
+          "8d1b1f6606de97f4ec0f15245293f0a8d2d8691da8c69a2ee038c716a73bcf04"
+        ],
+        "frinZ/spike34/YAMAGU32_YAMAGU34_2026155123000_c_spike34_rawvis_amp.png": [
+          915,
+          576,
+          "c53109f9ef8c23a8a6f167040713fa9a3a65c69d3f7453710a8f004589fce63d"
+        ],
+        "frinZ/spike34/YAMAGU32_YAMAGU34_2026155123000_c_spike34_rawvis_corrected_amp.png": [
+          915,
+          576,
+          "c53109f9ef8c23a8a6f167040713fa9a3a65c69d3f7453710a8f004589fce63d"
+        ],
+        "frinZ/spike34/YAMAGU32_YAMAGU34_2026155123000_c_spike34_rawvis_corrected_phase.png": [
+          915,
+          576,
+          "9fb0978d8a33650bd40017d4949ac58db6c1455e41587624cda69c7414c7d1ef"
+        ],
+        "frinZ/spike34/YAMAGU32_YAMAGU34_2026155123000_c_spike34_rawvis_phase.png": [
+          915,
+          576,
+          "c227179eaafcfcfdaf565cca2587dce13f8e722d26b87a4b04ac91396c7aea0c"
+        ],
+        "frinZ/spike34/YAMAGU32_YAMAGU34_2026155123000_c_spike34_spectrum_before_after.png": [
+          1200,
+          800,
+          "9f4cea3cc4690bac17801fad9322326c479318aa8432b25bd9aaba9650a7ec09"
+        ]
+      }
+    },
+    "msb": {
+      "args": [
+        "--rate-padding",
+        "1",
+        "--multi-sideband",
+        "YAMAGU32_YAMAGU34_2026019025900_c.cor",
+        "-1",
+        "0",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "-1",
+        "0"
+      ],
+      "ms": [
+        [
+          54.605,
+          49.141,
+          53.761,
+          50.158,
+          46.871
+        ],
+        [
+          48.573,
+          44.645,
+          41.218,
+          42.972,
+          40.641
+        ]
+      ],
+      "bytes": [
+        290762,
+        295743
+      ],
+      "rgb_sha256": {
+        "frinZ/multisideband/YAMAGU32_YAMAGU34_2026019025900_c_msb_freq_rate.png": [
+          1400,
+          1000,
+          "604e5861ce0dc8968a2609e43dd96c671e9dd6aef90a3044d2a27173058525b1"
+        ]
+      }
+    },
+    "phase": {
+      "args": [
+        "--phase-reference",
+        "hybrid",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "YAMAGU32_YAMAGU34_2026019025900_x.cor",
+        "8",
+        "8",
+        "5"
+      ],
+      "ms": [
+        [
+          66.483,
+          68.674,
+          63.644,
+          67.769,
+          64.517
+        ],
+        [
+          32.285,
+          34.046,
+          32.389,
+          34.844,
+          32.814
+        ]
+      ],
+      "bytes": [
+        10021,
+        52183
+      ],
+      "rgb_sha256": {
+        "frinZ/phase_reference/YAMAGU32_YAMAGU34_2026019025900_phsref.png": [
+          900,
+          600,
+          "e7c4415f53bfa7d47421ff53b246cd17be5c1660b9daadca3caa0536b8407d68"
+        ]
+      }
+    }
+  }
+}

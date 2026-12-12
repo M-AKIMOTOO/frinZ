@@ -8,7 +8,8 @@
 use crate::args::Args;
 use crate::npy_output::{npz_sidecar_path, write_named_real_1d_npz, NamedNpz, NpyMeta};
 use crate::output::{generate_output_names, insert_product_before_processing_suffixes};
-use crate::png_compress::{compress_png, compress_png_with_mode, CompressQuality};
+use crate::plot_bitmap::PlotBitmap;
+use crate::png_compress::CompressQuality;
 use crate::processing::ProcessResult;
 use crate::utils::safe_arg;
 use chrono::{DateTime, TimeZone, Utc};
@@ -38,6 +39,48 @@ fn plot_pool() -> &'static rayon::ThreadPool {
     })
 }
 
+/// Only independent images with distinct paths belong in a batch. Share
+/// the three rendering workers with the inner rasterizer to bound concurrency.
+pub(crate) fn render_batch<T: Sync>(
+    jobs: &[T],
+    draw: impl Fn(&T) -> Result<(), Box<dyn Error>> + Sync,
+) -> Result<(), Box<dyn Error>> {
+    if crate::plot_bitmap::legacy_png() || jobs.len() <= 1 {
+        return jobs.iter().try_for_each(draw);
+    }
+    plot_pool().install(|| {
+        jobs.par_iter()
+            .try_for_each(|job| draw(job).map_err(|e| e.to_string()))
+    })?;
+    Ok(())
+}
+
+// The old label family had a trailing space and triggered a second
+// system font lookup in addition to Plotters' default sans-serif mesh.
+fn fringe_font(size: u32) -> FontDesc<'static> {
+    let family = if crate::plot_bitmap::legacy_png() {
+        "sans-serif "
+    } else {
+        "sans-serif"
+    };
+    (family, size).into_font()
+}
+
+fn amplitude_colorbar(max_amplitude: f64) -> impl Iterator<Item = Rectangle<(f64, f64)>> {
+    const STEPS: usize = 100;
+    (0..STEPS).map(move |i| {
+        let value = i as f64 / (STEPS - 1) as f64;
+        let color = HSLColor((1.0 - value) * 0.7, 1.0, 0.5);
+        Rectangle::new(
+            [
+                (0.0, value * max_amplitude),
+                (1.0, (value + 1.0 / STEPS as f64) * max_amplitude),
+            ],
+            color.filled(),
+        )
+    })
+}
+
 fn build_heatmap_rgb_buffer<F>(
     width: u32,
     height: u32,
@@ -56,82 +99,89 @@ where
     let x_den = (width_usize.saturating_sub(1)).max(1) as f64;
     let y_den = (height_usize.saturating_sub(1)).max(1) as f64;
     let amp = amplitude_norm.max(1e-30);
+    if width_usize == 0 || height_usize == 0 {
+        return Vec::new();
+    }
+    let xs: Vec<_> = (0..width_usize)
+        .map(|px| x_min + (x_max - x_min) * px as f64 / x_den)
+        .collect();
     let mut buffer = vec![0u8; width_usize * height_usize * 3];
-
     plot_pool().install(|| {
         buffer
-            .par_chunks_mut(3)
+            .par_chunks_mut(width_usize * 3)
             .enumerate()
-            .for_each(|(idx, pixel)| {
-                let px = idx % width_usize;
-                let py = idx / width_usize;
-                let x = x_min + (x_max - x_min) * px as f64 / x_den;
+            .for_each(|(py, row)| {
                 let y = y_max - (y_max - y_min) * py as f64 / y_den;
-                let normalized = (heatmap_func(x, y) / amp).clamp(0.0, 1.0);
-                let (r, g, b) = HSLColor((1.0 - normalized) * 0.7, 1.0, 0.5).rgb();
-                pixel[0] = r;
-                pixel[1] = g;
-                pixel[2] = b;
+                for (pixel, &x) in row.chunks_exact_mut(3).zip(&xs) {
+                    let normalized = (heatmap_func(x, y) / amp).clamp(0.0, 1.0);
+                    let (r, g, b) = HSLColor((1.0 - normalized) * 0.7, 1.0, 0.5).rgb();
+                    pixel.copy_from_slice(&[r, g, b]);
+                }
             });
     });
-
     buffer
 }
 
-pub(crate) fn rasterize_rgb_grid<T, F>(
+// Preserve the original endpoint-inclusive floor mapping, including for
+// flipped axes. Several consecutive pixels can refer to one source cell.
+fn grid_indices(pixels: usize, samples: usize, flip: bool) -> Vec<usize> {
+    let last = samples - 1;
+    let den = (pixels - 1).max(1) as f64;
+    (0..pixels)
+        .map(|pixel| {
+            let index = (pixel as f64 * last as f64 / den).floor() as usize;
+            if flip {
+                last - index
+            } else {
+                index
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn rasterize_rgb_grid(
     output_width: u32,
     output_height: u32,
     sample_width: usize,
     sample_height: usize,
-    values: &[T],
     flip_x: bool,
     flip_y: bool,
-    colorize: &F,
-) -> Vec<u8>
-where
-    T: Copy + Into<f64> + Sync,
-    F: Fn(f64) -> (u8, u8, u8) + Sync,
-{
-    let output_width = output_width as usize;
-    let output_height = output_height as usize;
-    if output_width == 0
-        || output_height == 0
-        || sample_width == 0
-        || sample_height == 0
-        || values.len() < sample_width.saturating_mul(sample_height)
-    {
+    color: impl Fn(usize, usize) -> (u8, u8, u8) + Sync,
+) -> Vec<u8> {
+    let width = output_width as usize;
+    let height = output_height as usize;
+    if width == 0 || height == 0 || sample_width == 0 || sample_height == 0 {
         return Vec::new();
     }
-    let output_x_den = (output_width.saturating_sub(1)).max(1) as f64;
-    let output_y_den = (output_height.saturating_sub(1)).max(1) as f64;
-    let sample_x_max = sample_width.saturating_sub(1);
-    let sample_y_max = sample_height.saturating_sub(1);
-    let mut buffer = vec![0u8; output_width * output_height * 3];
-
+    let xs = grid_indices(width, sample_width, flip_x);
+    let ys = grid_indices(height, sample_height, flip_y);
+    let stride = width * 3;
+    let mut buffer = vec![0u8; stride * height];
+    let mut rows = buffer.as_mut_slice();
+    let mut bands = Vec::with_capacity(height.min(sample_height));
+    for run in ys.chunk_by(|a, b| a == b) {
+        let (band, rest) = rows.split_at_mut(run.len() * stride);
+        bands.push((run[0], band));
+        rows = rest;
+    }
     plot_pool().install(|| {
-        buffer
-            .par_chunks_mut(3)
-            .enumerate()
-            .for_each(|(idx, pixel)| {
-                let px = idx % output_width;
-                let py = idx / output_width;
-                let mut sample_x =
-                    (px as f64 * sample_x_max as f64 / output_x_den).floor() as usize;
-                let mut sample_y =
-                    (py as f64 * sample_y_max as f64 / output_y_den).floor() as usize;
-                if flip_x {
-                    sample_x = sample_x_max.saturating_sub(sample_x);
+        bands.into_par_iter().for_each(|(y, band)| {
+            let (first, rest) = band.split_at_mut(stride);
+            let mut previous = usize::MAX;
+            let mut rgb = [0; 3];
+            for (pixel, &x) in first.chunks_exact_mut(3).zip(&xs) {
+                if x != previous {
+                    let (r, g, b) = color(x, y);
+                    rgb = [r, g, b];
+                    previous = x;
                 }
-                if flip_y {
-                    sample_y = sample_y_max.saturating_sub(sample_y);
-                }
-                let (r, g, b) = colorize(values[sample_y * sample_width + sample_x].into());
-                pixel[0] = r;
-                pixel[1] = g;
-                pixel[2] = b;
-            });
+                pixel.copy_from_slice(&rgb);
+            }
+            for row in rest.chunks_exact_mut(stride) {
+                row.copy_from_slice(first);
+            }
+        });
     });
-
     buffer
 }
 
@@ -163,12 +213,12 @@ where
     )
 }
 
-pub(crate) fn rasterize_rgb_grid_on_axes_with_overlay<F, O>(
+pub(crate) fn rasterize_rgb_grid_on_axes_with_overlay<T: Copy + Into<f64> + Sync, F, O>(
     output_width: u32,
     output_height: u32,
     x_edges: &[f64],
     y_edges: &[f64],
-    values: &[f64],
+    values: &[T],
     x_range: (f64, f64),
     y_range: (f64, f64),
     log_y: bool,
@@ -210,30 +260,47 @@ where
         y_max - y_min
     };
 
+    // The axes can be irregular or descending. Resolve each position only
+    // once, but evaluate overlays for each pixel (borders depend on px/py).
+    let xs: Vec<_> = (0..width)
+        .map(|px| {
+            let x = x_min + x_span * px as f64 / x_den;
+            let cell = if x < edge_x_min || x > edge_x_max {
+                None
+            } else {
+                Some(axis_cell_index(x_edges, x, x_ascending))
+            };
+            (x, cell)
+        })
+        .collect();
     plot_pool().install(|| {
         buffer
-            .par_chunks_mut(3)
+            .par_chunks_mut(width * 3)
             .enumerate()
-            .for_each(|(index, pixel)| {
-                let px = index % width;
-                let py = index / width;
-                let x = x_min + x_span * px as f64 / x_den;
+            .for_each(|(py, row)| {
                 let y = if log_y {
                     (y_max.ln() - y_span * py as f64 / y_den).exp()
                 } else {
                     y_max - y_span * py as f64 / y_den
                 };
-                if x < edge_x_min || x > edge_x_max || y < edge_y_min || y > edge_y_max {
+                if y < edge_y_min || y > edge_y_max {
                     return;
                 }
-                let x_cell = axis_cell_index(x_edges, x, x_ascending);
                 let y_cell = axis_cell_index(y_edges, y, y_ascending);
-                let value = values[y_cell * x_cells + x_cell];
-                let (r, g, b) =
-                    overlay(x_cell, y_cell, px, py, x, y).unwrap_or_else(|| colorize(value));
-                pixel[0] = r;
-                pixel[1] = g;
-                pixel[2] = b;
+                let samples = &values[y_cell * x_cells..(y_cell + 1) * x_cells];
+                let mut previous = usize::MAX;
+                let mut base = (0, 0, 0);
+                for (px, (pixel, &(x, cell))) in row.chunks_exact_mut(3).zip(&xs).enumerate() {
+                    let Some(x_cell) = cell else { continue };
+                    let (r, g, b) = overlay(x_cell, y_cell, px, py, x, y).unwrap_or_else(|| {
+                        if x_cell != previous {
+                            base = colorize(samples[x_cell].into());
+                            previous = x_cell;
+                        }
+                        base
+                    });
+                    pixel.copy_from_slice(&[r, g, b]);
+                }
             });
     });
 
@@ -281,12 +348,17 @@ where
             .saturating_mul(height as usize)
             .saturating_mul(3)
     ];
+    if x_values.len() != y_values.len() {
+        return buffer;
+    }
     rasterize_scatter_layer_rgb_buffer(
         buffer,
         width,
         height,
-        x_values,
-        y_values,
+        x_values
+            .iter()
+            .zip(y_values)
+            .map(|(&x, &y)| (x.into(), y.into())),
         x_range,
         y_range,
         (0, 0, 255),
@@ -295,29 +367,20 @@ where
     )
 }
 
-fn rasterize_scatter_layer_rgb_buffer<X, Y>(
+fn rasterize_scatter_layer_rgb_buffer(
     mut buffer: Vec<u8>,
     width: u32,
     height: u32,
-    x_values: &[X],
-    y_values: &[Y],
+    points: impl ExactSizeIterator<Item = (f64, f64)>,
     x_range: (f64, f64),
     y_range: (f64, f64),
     color: (u8, u8, u8),
     opacity: f64,
     radius: isize,
-) -> Vec<u8>
-where
-    X: Copy + Into<f64>,
-    Y: Copy + Into<f64>,
-{
+) -> Vec<u8> {
     let width = width as usize;
     let height = height as usize;
-    if width == 0
-        || height == 0
-        || buffer.len() < width.saturating_mul(height).saturating_mul(3)
-        || x_values.len() != y_values.len()
-    {
+    if width == 0 || height == 0 || buffer.len() < width.saturating_mul(height).saturating_mul(3) {
         return buffer;
     }
 
@@ -330,12 +393,17 @@ where
     }
 
     let max_points = 200_000usize;
-    let stride = x_values.len().div_ceil(max_points).max(1);
+    let stride = points.len().div_ceil(max_points).max(1);
     let color = [color.0, color.1, color.2];
     let opacity = opacity.clamp(0.0, 1.0);
-    for idx in (0..x_values.len()).step_by(stride) {
-        let x = x_values[idx].into();
-        let y = y_values[idx].into();
+    // A layer has a single color and opacity. Precompute the exact rounded
+    // blend for each possible background byte, preserving draw order.
+    let blend: [[u8; 256]; 3] = color.map(|foreground| {
+        std::array::from_fn(|background| {
+            (background as f64 * (1.0 - opacity) + foreground as f64 * opacity).round() as u8
+        })
+    });
+    for (x, y) in points.step_by(stride) {
         if !x.is_finite() || !y.is_finite() || x < x_min || x > x_max || y < y_min || y > y_max {
             continue;
         }
@@ -358,9 +426,8 @@ where
                 let offset = (pixel_y as usize * width + pixel_x as usize) * 3;
                 for channel in 0..3 {
                     // Composite in input order so repeated samples retain density.
-                    buffer[offset + channel] = (buffer[offset + channel] as f64 * (1.0 - opacity)
-                        + color[channel] as f64 * opacity)
-                        .round() as u8;
+                    let value = &mut buffer[offset + channel];
+                    *value = blend[channel][*value as usize];
                 }
             }
         }
@@ -369,8 +436,8 @@ where
     buffer
 }
 
-// Sample only displayed pixels. A supplied maximum avoids rescanning the plane;
-// otherwise compute it without retaining a second copy of the sampled grid.
+// Regular spectra only sample displayed pixels. The fixed 400 x 400 MSB
+// view needs the exact peak of its grid, so retain those samples for drawing.
 fn build_sampled_heatmap_rgb_buffer<F>(
     output_width: u32,
     output_height: u32,
@@ -396,45 +463,43 @@ where
         let y = y_min + (y_max - y_min) * py as f64 / sample_y_den;
         heatmap_func(x, y)
     };
-    let amplitude_norm = max_amplitude.unwrap_or_else(|| {
-        plot_pool().install(|| {
-            (0..sample_height)
-                .into_par_iter()
-                .map(|py| {
-                    (0..sample_width)
-                        .map(|px| sample(px, py))
-                        .fold(f64::NEG_INFINITY, f64::max)
-                })
-                .reduce(|| f64::NEG_INFINITY, f64::max)
+    let mut samples = Vec::new();
+    let amp = max_amplitude
+        .unwrap_or_else(|| {
+            samples.resize(sample_width * sample_height, 0.0);
+            plot_pool().install(|| {
+                samples
+                    .par_chunks_mut(sample_width)
+                    .enumerate()
+                    .map(|(y, row)| {
+                        let mut peak = f64::NEG_INFINITY;
+                        for (x, value) in row.iter_mut().enumerate() {
+                            *value = sample(x, y);
+                            peak = peak.max(*value);
+                        }
+                        peak
+                    })
+                    .reduce(|| f64::NEG_INFINITY, f64::max)
+            })
         })
-    });
-    let amp = amplitude_norm.max(1e-30);
-    let width = output_width as usize;
-    let height = output_height as usize;
-    let x_indices: Vec<usize> = (0..width)
-        .map(|px| {
-            (px as f64 * sample_x_den / width.saturating_sub(1).max(1) as f64).floor() as usize
-        })
-        .map(|px| px.min(sample_width - 1))
-        .collect();
-    let mut buffer = vec![0u8; width * height * 3];
-    plot_pool().install(|| {
-        buffer
-            .par_chunks_mut(width * 3)
-            .enumerate()
-            .for_each(|(py, row)| {
-                let sample_y = (py as f64 * (sample_height - 1) as f64
-                    / height.saturating_sub(1).max(1) as f64)
-                    .floor() as usize;
-                let sample_y = sample_height - 1 - sample_y;
-                for (pixel, &sample_x) in row.chunks_exact_mut(3).zip(&x_indices) {
-                    let normalized = (sample(sample_x, sample_y) / amp).clamp(0.0, 1.0);
-                    let (r, g, b) = HSLColor((1.0 - normalized) * 0.7, 1.0, 0.5).rgb();
-                    pixel.copy_from_slice(&[r, g, b]);
-                }
-            });
-    });
-    buffer
+        .max(1e-30);
+    rasterize_rgb_grid(
+        output_width,
+        output_height,
+        sample_width,
+        sample_height,
+        false,
+        true,
+        |x, y| {
+            let value = if samples.is_empty() {
+                sample(x, y)
+            } else {
+                samples[y * sample_width + x]
+            };
+            let normalized = (value / amp).clamp(0.0, 1.0);
+            HSLColor((1.0 - normalized) * 0.7, 1.0, 0.5).rgb()
+        },
+    )
 }
 
 pub fn delay_plane(
@@ -460,7 +525,9 @@ pub fn delay_plane(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let width = 1400;
     let height = 1000;
-    let root = BitMapBackend::new(output_path, (width, height)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (width, height))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     let (upper, lower) = root.split_vertically(height / 2);
@@ -555,7 +622,7 @@ pub fn delay_plane(
             .y_labels(10)
             .x_max_light_lines(0)
             .y_max_light_lines(0)
-            .label_style(("sans-serif ", 28))
+            .label_style(fringe_font(28))
             .x_label_formatter(&|v| format!("{:.0}", v))
             .y_label_formatter(&|v| format!("{:.2e}", v))
             .draw()?;
@@ -624,18 +691,7 @@ pub fn delay_plane(
             .set_label_area_size(LabelAreaPosition::Bottom, 20)
             .build_cartesian_2d(0.0..1.0, 0.0..max_amplitude)?;
 
-        let steps = 100;
-        for i in 0..steps {
-            let value = i as f64 / (steps - 1) as f64;
-            let color = HSLColor((1.0 - value) * 0.7, 1.0, 0.5);
-            colorbar.draw_series(std::iter::once(Rectangle::new(
-                [
-                    (0.0, value * max_amplitude),
-                    (1.0, (value + 1.0 / steps as f64) * max_amplitude),
-                ],
-                color.filled(),
-            )))?;
-        }
+        colorbar.draw_series(amplitude_colorbar(max_amplitude))?;
 
         colorbar
             .configure_mesh()
@@ -643,12 +699,11 @@ pub fn delay_plane(
             .disable_y_mesh()
             .disable_x_axis()
             .y_labels(7)
-            .y_label_style(("sans-serif ", 24))
+            .y_label_style(fringe_font(24))
             .y_label_formatter(&|v| format!("{:.1e}", v))
             .draw()?;
 
         root.present()?;
-        compress_png_with_mode(output_path, CompressQuality::High);
         return Ok(());
     }
 
@@ -671,7 +726,7 @@ pub fn delay_plane(
         .axis_style(BLACK.stroke_width(1))
         .x_label_formatter(&|v| format!("{:.0}", v))
         .y_label_formatter(&|v| format!("{:.1e}", v))
-        .label_style(("sans-serif ", 30))
+        .label_style(fringe_font(30))
         .draw()?;
 
     chart1.draw_series(LineSeries::new(
@@ -747,7 +802,7 @@ pub fn delay_plane(
         .axis_style(BLACK.stroke_width(1))
         //.x_label_formatter(&|v| format!("{:.1}", v))
         .y_label_formatter(&|v| format!("{:.1e}", v))
-        .label_style(("sans-serif ", 30))
+        .label_style(fringe_font(30))
         .draw()?;
 
     chart2.draw_series(LineSeries::new(
@@ -822,7 +877,7 @@ pub fn delay_plane(
         .y_labels(10)
         .x_max_light_lines(0)
         .y_max_light_lines(0)
-        .label_style(("sans-serif ", 30))
+        .label_style(fringe_font(30))
         .x_label_formatter(&|v| format!("{:.0}", v))
         .y_label_formatter(&|v| format!("{:.2e}", v))
         .draw()?;
@@ -896,18 +951,7 @@ pub fn delay_plane(
         .set_label_area_size(LabelAreaPosition::Bottom, 25)
         .build_cartesian_2d(0.0..1.0, 0.0..max_amplitude)?;
 
-    let steps = 100;
-    for i in 0..steps {
-        let value = i as f64 / (steps - 1) as f64;
-        let color = HSLColor((1.0 - value) * 0.7, 1.0, 0.5);
-        colorbar.draw_series(std::iter::once(Rectangle::new(
-            [
-                (0.0, value * max_amplitude),
-                (1.0, (value + 1.0 / steps as f64) * max_amplitude),
-            ],
-            color.filled(),
-        )))?;
-    }
+    colorbar.draw_series(amplitude_colorbar(max_amplitude))?;
 
     colorbar
         .configure_mesh()
@@ -915,12 +959,12 @@ pub fn delay_plane(
         .disable_y_mesh()
         .disable_x_axis()
         .y_labels(7)
-        .y_label_style(("sans-serif ", 30))
+        .y_label_style(fringe_font(30))
         .y_label_formatter(&|v| format!("{:.1e}", v))
         .draw()?;
 
     // 5. Stats
-    let font = ("sans-serif ", 35).into_font();
+    let font = fringe_font(35);
     let left_x = 30;
     let right_x = 670;
     let mut y = 20;
@@ -935,7 +979,7 @@ pub fn delay_plane(
         y += 35;
     }
     if delay_profile_pre_bp.is_some() || rate_profile_pre_bp.is_some() {
-        let legend_font = ("sans-serif ", 28).into_font();
+        let legend_font = fringe_font(28);
         lower_right.draw(&Text::new(
             "Green: BP corrected / Red: pre-BP",
             (left_x, y + 20),
@@ -944,7 +988,6 @@ pub fn delay_plane(
     }
 
     root.present()?;
-    compress_png_with_mode(output_path, CompressQuality::High);
     Ok(())
 }
 
@@ -967,7 +1010,9 @@ pub fn frequency_plane(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let width = 1400;
     let height = 1000;
-    let root = BitMapBackend::new(output_path, (width, height)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (width, height))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     let (left_area, right_area) = root.split_horizontally(width / 2);
@@ -1032,7 +1077,7 @@ pub fn frequency_plane(
         .y_desc("Phase")
         .y_label_formatter(&|y| format!("{:.0}", y))
         .y_labels(6)
-        .label_style(("sans-serif ", 30))
+        .label_style(fringe_font(30))
         .draw()?;
     phase_chart.draw_series(LineSeries::new(
         freq_phase_profile
@@ -1074,7 +1119,7 @@ pub fn frequency_plane(
         .x_labels(7)
         .y_labels(7)
         .axis_style(BLACK.stroke_width(1))
-        .label_style(("sans-serif ", 30))
+        .label_style(fringe_font(30))
         .x_label_formatter(&|y| format!("{:.0}", y))
         .y_label_formatter(&|y| format!("{:.1e}", y))
         .draw()?;
@@ -1119,7 +1164,7 @@ pub fn frequency_plane(
         .x_labels(7)
         //.y_labels(7)
         .axis_style(BLACK.stroke_width(1))
-        .label_style(("sans-serif ", 30))
+        .label_style(fringe_font(30))
         .y_label_formatter(&|y| format!("{:.1e}", y))
         .draw()?;
     rate_chart.draw_series(LineSeries::new(
@@ -1165,7 +1210,7 @@ pub fn frequency_plane(
         .y_max_light_lines(0)
         .x_label_formatter(&|y| format!("{:.0}", y))
         .y_label_formatter(&|y| format!("{:.1}", y))
-        .label_style(("sans-serif ", 30))
+        .label_style(fringe_font(30))
         .draw()?;
 
     let resolution_x = heatmap_res_x.max(2);
@@ -1203,18 +1248,7 @@ pub fn frequency_plane(
         .set_label_area_size(LabelAreaPosition::Bottom, 25)
         .build_cartesian_2d(0.0..1.0, 0.0..max_amplitude)?;
 
-    let steps = 100;
-    for i in 0..steps {
-        let value = i as f64 / (steps - 1) as f64;
-        let color = HSLColor((1.0 - value) * 0.7, 1.0, 0.5);
-        colorbar.draw_series(std::iter::once(Rectangle::new(
-            [
-                (0.0, value * max_amplitude),
-                (1.0, (value + 1.0 / steps as f64) * max_amplitude),
-            ],
-            color.filled(),
-        )))?;
-    }
+    colorbar.draw_series(amplitude_colorbar(max_amplitude))?;
 
     colorbar
         .configure_mesh()
@@ -1222,12 +1256,12 @@ pub fn frequency_plane(
         .disable_y_mesh()
         .disable_x_axis()
         .y_labels(7)
-        .y_label_style(("sans-serif ", 30))
+        .y_label_style(fringe_font(30))
         .y_label_formatter(&|v| format!("{:.1e}", v))
         .draw()?;
 
     // 5. Stats
-    let font = ("sans-serif ", 35).into_font();
+    let font = fringe_font(35);
     let left_x = 30;
     let right_x = stats_area.get_pixel_range().0.len() as i32 - 30;
     let mut y = 20;
@@ -1245,7 +1279,7 @@ pub fn frequency_plane(
         || freq_phase_profile_pre_bp.is_some()
         || rate_profile_pre_bp.is_some()
     {
-        let legend_font = ("sans-serif ", 28).into_font();
+        let legend_font = fringe_font(28);
         stats_area.draw(&Text::new(
             "Green: BP corrected / Red: pre-BP",
             (left_x, y + 20),
@@ -1254,7 +1288,6 @@ pub fn frequency_plane(
     }
 
     root.present()?;
-    compress_png_with_mode(output_path, CompressQuality::High);
     Ok(())
 }
 
@@ -1616,7 +1649,9 @@ pub fn add_plot(
                     let output_stem =
                         insert_product_before_processing_suffixes(output_path, filename_suffix);
                     let file_path = format!("{output_stem}.png");
-                    let root = BitMapBackend::new(&file_path, (900, 600)).into_drawing_area();
+                    let root = PlotBitmap::new(&file_path, (900, 600))
+                        .with_legacy_compression(CompressQuality::Low)
+                        .into_drawing_area();
                     root.fill(&WHITE).map_err(|error| error.to_string())?;
 
                     let mut y_min = data.iter().cloned().fold(f32::INFINITY, f32::min);
@@ -1641,7 +1676,7 @@ pub fn add_plot(
                     let mut chart = ChartBuilder::on(&root)
                         .caption(
                             format!("{}, length: {:.3} s", source_name, len_val_sec),
-                            ("sans-serif ", 25).into_font(),
+                            fringe_font(25),
                         )
                         .margin(10)
                         .x_label_area_size(60)
@@ -1671,7 +1706,7 @@ pub fn add_plot(
                         .y_labels(if filename_suffix == "phase" { 7 } else { 5 })
                         .x_max_light_lines(0)
                         .y_max_light_lines(0)
-                        .label_style(("sans-serif ", 25).into_font())
+                        .label_style(fringe_font(25))
                         .draw()
                         .map_err(|error| error.to_string())?;
 
@@ -1687,7 +1722,6 @@ pub fn add_plot(
                     root.present().map_err(|error| error.to_string())?;
                     drop(chart);
                     drop(root);
-                    compress_png_with_mode(&file_path, CompressQuality::Low);
                     Ok(())
                 },
             )
@@ -1730,7 +1764,9 @@ pub fn cumulate_plot(
     let cumulate_filename = format!("{output_stem}.png");
     let cumulate_filepath = cumulate_path.join(cumulate_filename);
 
-    let root = BitMapBackend::new(&cumulate_filepath, (900, 600)).into_drawing_area();
+    let root = PlotBitmap::new(&cumulate_filepath, (900, 600))
+        .with_legacy_compression(CompressQuality::Low)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     // Determine the Y-axis range dynamically
@@ -1770,7 +1806,7 @@ pub fn cumulate_plot(
         .y_label_formatter(&|v| format!("{:.0}", v))
         .x_labels(10)
         .y_labels(10)
-        .label_style(("sans-serif ", 25).into_font())
+        .label_style(fringe_font(25))
         .max_light_lines(9)
         .light_line_style(BLACK.mix(0.15))
         .draw()?;
@@ -1863,7 +1899,6 @@ pub fn cumulate_plot(
     }
 
     root.present()?;
-    compress_png_with_mode(&cumulate_filepath, CompressQuality::Low);
     Ok(())
 }
 
@@ -1876,12 +1911,15 @@ pub fn phase_reference_plot(
     residual_target_phases: &[f32],
     output_path: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let root = BitMapBackend::new(output_path, (900, 600)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (900, 600))
+        .with_legacy_compression(CompressQuality::Low)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     let all_times: Vec<&DateTime<Utc>> = cal_times.iter().chain(target_times.iter()).collect();
     if all_times.is_empty() {
         println!("Warning: No data to plot in phase_reference_plot.");
+        root.present()?;
         return Ok(());
     }
     let mut x_min = **all_times.iter().min().unwrap();
@@ -1998,7 +2036,6 @@ pub fn phase_reference_plot(
         .draw()?;
 
     root.present()?;
-    compress_png_with_mode(output_path, CompressQuality::Low);
     Ok(())
 }
 
@@ -2007,10 +2044,13 @@ pub fn plot_allan_deviation(
     data: &[(f32, f32)],
     source_name: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let root = BitMapBackend::new(output_path, (900, 600)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (900, 600))
+        .with_legacy_compression(CompressQuality::Low)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     if data.is_empty() {
+        root.present()?;
         return Ok(());
     }
 
@@ -2056,7 +2096,6 @@ pub fn plot_allan_deviation(
     ))?;
 
     root.present()?;
-    compress_png_with_mode(output_path, CompressQuality::Low);
     Ok(())
 }
 
@@ -2121,7 +2160,9 @@ pub fn plot_acel_search_result<P: AsRef<Path>>(
         }
     };
 
-    let root = BitMapBackend::new(output_path.as_ref(), (900, 600)).into_drawing_area();
+    let root = PlotBitmap::new(output_path.as_ref(), (900, 600))
+        .with_legacy_compression(CompressQuality::Low)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     if let Some(res) = residuals.filter(|r| !r.is_empty()) {
@@ -2253,7 +2294,6 @@ pub fn plot_acel_search_result<P: AsRef<Path>>(
     }
 
     root.present()?;
-    compress_png_with_mode(output_path.as_ref(), CompressQuality::Low);
     Ok(())
 }
 
@@ -2264,11 +2304,26 @@ pub fn plot_sky_map<P: AsRef<Path>>(
     max_x_idx: usize,
     max_y_idx: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    plot_sky_map_candidate(
+        output_path,
+        map_data,
+        cell_size_rad,
+        Some((max_x_idx, max_y_idx)),
+    )
+}
+
+pub(crate) fn plot_sky_map_candidate<P: AsRef<Path>>(
+    output_path: P,
+    map_data: &ndarray::Array2<f32>,
+    cell_size_rad: f64,
+    peak: Option<(usize, usize)>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let (height, width) = map_data.dim();
     // Define a fixed output image size for consistent plot appearance
     let backend_width = 1024;
     let backend_height = 800;
-    let root = BitMapBackend::new(output_path.as_ref(), (backend_width, backend_height))
+    let root = PlotBitmap::new(output_path.as_ref(), (backend_width, backend_height))
+        .with_legacy_compression(CompressQuality::Low)
         .into_drawing_area();
     root.fill(&WHITE)?;
 
@@ -2278,10 +2333,11 @@ pub fn plot_sky_map<P: AsRef<Path>>(
     let min_val = map_data.iter().fold(f32::INFINITY, |a, &b| a.min(b));
 
     let rad_to_mas = 180.0 / PI * 3600.0 * 1_000.0;
-    let l_mas_max = (width as f64 / 2.0) * cell_size_rad * rad_to_mas;
-    let m_mas_max = (height as f64 / 2.0) * cell_size_rad * rad_to_mas;
-    let l_range = l_mas_max..-l_mas_max; // Invert RA axis
-    let m_range = -m_mas_max..m_mas_max;
+    let cell = cell_size_rad * rad_to_mas;
+    let l = |x: f64| (x - (width / 2) as f64) * cell;
+    let m = |y: f64| ((height / 2) as f64 - y) * cell;
+    let l_range = l(width as f64 - 0.5)..l(-0.5);
+    let m_range = m(height as f64 - 0.5)..m(-0.5);
 
     let mut chart = ChartBuilder::on(&main_area)
         .x_label_area_size(65)
@@ -2292,15 +2348,14 @@ pub fn plot_sky_map<P: AsRef<Path>>(
 
     chart
         .configure_mesh()
-        .x_desc("ΔRA (mas)")
-        .y_desc("ΔDec (mas)")
+        .x_desc("l (east, mas)")
+        .y_desc("m (north, mas)")
         .x_label_formatter(&|x| format!("{:.0}", x))
         .y_label_formatter(&|y| format!("{:.0}", y))
         .label_style(("sans-serif", 30))
         .draw()?;
 
     // Rasterize the map at the plot area's pixel size instead of drawing every cell.
-    let map_values: Vec<f32> = map_data.iter().copied().collect();
     let (plot_x, plot_y) = chart.plotting_area().get_pixel_range();
     let bitmap_width = plot_x.len().max(1) as u32;
     let bitmap_height = plot_y.len().max(1) as u32;
@@ -2309,12 +2364,12 @@ pub fn plot_sky_map<P: AsRef<Path>>(
         bitmap_height,
         width,
         height,
-        &map_values,
         true,
         false,
-        &|value| {
+        |x, y| {
+            let value = map_data[[y, x]];
             let mut norm_val = if max_val > min_val {
-                (value as f32 - min_val) / (max_val - min_val)
+                (value - min_val) / (max_val - min_val)
             } else {
                 0.0
             };
@@ -2340,17 +2395,14 @@ pub fn plot_sky_map<P: AsRef<Path>>(
         &|c, s, st| Cross::new(c, s, st.stroke_width(2)), // Draw a cross
     ))?;
 
-    // Add a red 'X' mark at the maximum value position
-    let (height, width) = map_data.dim(); // Get dimensions for calculation
-    let l_mas_max_val = ((max_x_idx as f64) - (width as f64 / 2.0)) * cell_size_rad * rad_to_mas;
-    let m_mas_max_val = ((height as f64 / 2.0) - max_y_idx as f64) * cell_size_rad * rad_to_mas;
-
-    chart.draw_series(PointSeries::of_element(
-        vec![(l_mas_max_val, m_mas_max_val)], // Center of the 'X'
-        10,                                   // Size of the 'X'
-        &RED,                                 // Color of the 'X'
-        &|c, s, st| Cross::new(c, s, st.stroke_width(2)), // Draw a cross
-    ))?;
+    if let Some((x, y)) = peak {
+        chart.draw_series(PointSeries::of_element(
+            vec![(l(x as f64), m(y as f64))],
+            10,
+            &RED,
+            &|c, s, st| Cross::new(c, s, st.stroke_width(2)),
+        ))?;
+    }
 
     // Draw color bar
     let mut colorbar_chart = ChartBuilder::on(&colorbar_area)
@@ -2386,7 +2438,6 @@ pub fn plot_sky_map<P: AsRef<Path>>(
     }))?;
 
     root.present()?;
-    compress_png_with_mode(output_path.as_ref(), CompressQuality::Low);
     Ok(())
 }
 
@@ -2402,7 +2453,9 @@ pub fn plot_dynamic_spectrum_freq<S: Data<Elem = Complex<f32>>>(
 
     let width = 1200;
     let height = 1000;
-    let root = BitMapBackend::new(output_path, (width, height)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (width, height))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     let (upper, lower) = root.split_vertically(height / 2);
@@ -2411,9 +2464,14 @@ pub fn plot_dynamic_spectrum_freq<S: Data<Elem = Complex<f32>>>(
     let time_range = 0..time_samples;
 
     // --- Amplitude Heatmap ---
-    let amplitudes: Vec<f32> = spectrum_array.iter().map(|value| value.norm()).collect();
-    let max_amp = amplitudes.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let min_amp = amplitudes.iter().copied().fold(f32::INFINITY, f32::min);
+    let spectrum = spectrum_array.view();
+    let (min_amp, max_amp) =
+        spectrum
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), z| {
+                let value = z.norm();
+                (lo.min(value), hi.max(value))
+            });
 
     let mut amp_chart = ChartBuilder::on(&upper)
         .caption(
@@ -2444,12 +2502,12 @@ pub fn plot_dynamic_spectrum_freq<S: Data<Elem = Complex<f32>>>(
         bitmap_height,
         freq_channels,
         time_samples,
-        &amplitudes,
         false,
         true,
-        &|value| {
+        |x, y| {
+            let value = spectrum[[y, x]].norm();
             let norm_val = if max_amp > min_amp {
-                (value as f32 - min_amp) / (max_amp - min_amp)
+                (value - min_amp) / (max_amp - min_amp)
             } else {
                 0.0
             };
@@ -2486,10 +2544,6 @@ pub fn plot_dynamic_spectrum_freq<S: Data<Elem = Complex<f32>>>(
         .label_style(("sans-serif", 25).into_font())
         .draw()?;
 
-    let phases: Vec<f32> = spectrum_array
-        .iter()
-        .map(|value| (safe_arg(value).to_degrees() + 180.0) / 360.0)
-        .collect();
     let (plot_x, plot_y) = phase_chart.plotting_area().get_pixel_range();
     let bitmap_width = plot_x.len().max(1) as u32;
     let bitmap_height = plot_y.len().max(1) as u32;
@@ -2498,10 +2552,14 @@ pub fn plot_dynamic_spectrum_freq<S: Data<Elem = Complex<f32>>>(
         bitmap_height,
         freq_channels,
         time_samples,
-        &phases,
         false,
         true,
-        &|value| ViridisRGB.get_color(value.clamp(0.0, 1.0)).rgb(),
+        |x, y| {
+            let normalized = (safe_arg(&spectrum[[y, x]]).to_degrees() + 180.0) / 360.0;
+            ViridisRGB
+                .get_color((normalized as f64).clamp(0.0, 1.0))
+                .rgb()
+        },
     );
     let phase_bitmap = BitMapElement::<_, RGBPixel>::with_owned_buffer(
         (0, time_samples),
@@ -2512,7 +2570,6 @@ pub fn plot_dynamic_spectrum_freq<S: Data<Elem = Complex<f32>>>(
     phase_chart.draw_series(std::iter::once(phase_bitmap))?;
 
     root.present()?;
-    compress_png(output_path);
     Ok(())
 }
 
@@ -2528,7 +2585,9 @@ pub fn plot_dynamic_spectrum_lag(
 
     let width = 1200;
     let height = 600;
-    let root = BitMapBackend::new(output_path, (width, height)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (width, height))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     let lag_range_min = -(lag_samples as i32 / 2);
@@ -2560,7 +2619,6 @@ pub fn plot_dynamic_spectrum_lag(
         .label_style(("sans-serif", 25).into_font())
         .draw()?;
 
-    let values: Vec<f32> = lag_data.iter().copied().collect();
     let (plot_x, plot_y) = chart.plotting_area().get_pixel_range();
     let bitmap_width = plot_x.len().max(1) as u32;
     let bitmap_height = plot_y.len().max(1) as u32;
@@ -2569,12 +2627,12 @@ pub fn plot_dynamic_spectrum_lag(
         bitmap_height,
         lag_samples,
         time_samples,
-        &values,
         false,
         true,
-        &|value| {
+        |x, y| {
+            let value = lag_data[[y, x]];
             let norm_val = if max_val > min_val {
-                (value as f32 - min_val) / (max_val - min_val)
+                (value - min_val) / (max_val - min_val)
             } else {
                 0.0
             };
@@ -2590,7 +2648,6 @@ pub fn plot_dynamic_spectrum_lag(
     chart.draw_series(std::iter::once(bitmap))?;
 
     root.present()?;
-    compress_png(output_path);
     Ok(())
 }
 
@@ -2656,8 +2713,9 @@ fn gaussian_blur_2d(data: &[Vec<f32>], sigma: f32) -> std::borrow::Cow<'_, [Vec<
 }
 
 fn draw_heatmap_with_colorbar(
-    area: &DrawingArea<BitMapBackend, Shift>,
-    data: &[Vec<f32>],
+    area: &DrawingArea<PlotBitmap<'_>, Shift>,
+    (rows, cols): (usize, usize),
+    sample: impl Fn(usize, usize) -> f32 + Sync,
     x_desc: &str,
     y_desc: &str,
     y_label_formatter: impl Fn(&usize) -> String,
@@ -2669,8 +2727,6 @@ fn draw_heatmap_with_colorbar(
     color_bar_label_formatter: impl Fn(f32) -> String,
     spike_channels: &[usize],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let (rows, cols) = (data.len(), data[0].len());
-
     let (area_width, _area_height) = area.dim_in_pixel();
     let color_bar_area_width: u32 = 150;
     let chart_width = area_width.saturating_sub(color_bar_area_width);
@@ -2707,30 +2763,18 @@ fn draw_heatmap_with_colorbar(
     let (plot_x, plot_y) = chart.plotting_area().get_pixel_range();
     let bitmap_width = plot_x.len().max(1) as u32;
     let bitmap_height = plot_y.len().max(1) as u32;
-    let width = bitmap_width as usize;
-    let height = bitmap_height as usize;
-    let x_indices: Vec<usize> = (0..width)
-        .map(|x| {
-            (x as f64 * (cols - 1) as f64 / width.saturating_sub(1).max(1) as f64).floor() as usize
-        })
-        .collect();
-    let mut heatmap_buffer = vec![0u8; width * height * 3];
-    plot_pool().install(|| {
-        heatmap_buffer
-            .par_chunks_mut(width * 3)
-            .enumerate()
-            .for_each(|(y, pixels)| {
-                let row = rows
-                    - 1
-                    - (y as f64 * (rows - 1) as f64 / height.saturating_sub(1).max(1) as f64)
-                        .floor() as usize;
-                for (pixel, &column) in pixels.chunks_exact_mut(3).zip(&x_indices) {
-                    let normalized = color_value_normalizer(data[row][column]).clamp(0.0, 1.0);
-                    let (r, g, b) = ViridisRGB.get_color(normalized).rgb();
-                    pixel.copy_from_slice(&[r, g, b]);
-                }
-            });
-    });
+    let heatmap_buffer = rasterize_rgb_grid(
+        bitmap_width,
+        bitmap_height,
+        cols,
+        rows,
+        false,
+        true,
+        |column, row| {
+            let normalized = color_value_normalizer(sample(row, column)).clamp(0.0, 1.0);
+            ViridisRGB.get_color(normalized).rgb()
+        },
+    );
     let bitmap = BitMapElement::<_, RGBPixel>::with_owned_buffer(
         (0, rows),
         (bitmap_width, bitmap_height),
@@ -2819,85 +2863,108 @@ fn draw_heatmap_with_colorbar(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum SpectrumPanel {
+    Amplitude,
+    Phase,
+}
+
+fn draw_spectrum_panel(
+    area: &DrawingArea<PlotBitmap<'_>, Shift>,
+    data: &[Vec<Complex<f32>>],
+    sigma: f32,
+    panel: SpectrumPanel,
+    spikes: &[usize],
+) -> Result<(), Box<dyn Error>> {
+    let rows = data.len();
+    let cols = data.first().map_or(0, Vec::len);
+    if cols == 0 {
+        return Err("Spectrum data for heatmap is empty".into());
+    }
+    if data.iter().any(|row| row.len() != cols) {
+        return Err("Spectrum rows have different channel counts".into());
+    }
+    let project = |z: &Complex<f32>| match panel {
+        SpectrumPanel::Amplitude => z.norm(),
+        SpectrumPanel::Phase => safe_arg(z).to_degrees(),
+    };
+    // Without smoothing the phase only needs to be evaluated at displayed
+    // samples. The amplitude range still uses the entire observation.
+    let blurred = (sigma > 0.0).then(|| {
+        let values: Vec<Vec<f32>> = data
+            .iter()
+            .map(|row| row.iter().map(project).collect())
+            .collect();
+        gaussian_blur_2d(&values, sigma).into_owned()
+    });
+    let sample = |row: usize, col: usize| match &blurred {
+        Some(field) => field[row][col],
+        None => project(&data[row][col]),
+    };
+    match panel {
+        SpectrumPanel::Amplitude => {
+            let mut min_amp = f32::MAX;
+            let mut max_amp = 0.0_f32;
+            for row in 0..rows {
+                for col in 0..cols {
+                    let v = sample(row, col);
+                    min_amp = min_amp.min(v);
+                    max_amp = max_amp.max(v);
+                }
+            }
+            draw_heatmap_with_colorbar(
+                area,
+                (rows, cols),
+                sample,
+                "Channels",
+                "PP",
+                |v| format!("{v}"),
+                "Amplitude (a.u.)",
+                min_amp,
+                max_amp,
+                5,
+                |v| {
+                    if max_amp > min_amp {
+                        ((v - min_amp) / (max_amp - min_amp)) as f64
+                    } else {
+                        0.0
+                    }
+                },
+                |v| format!("{:.1e}", v),
+                spikes,
+            )
+        }
+        SpectrumPanel::Phase => draw_heatmap_with_colorbar(
+            area,
+            (rows, cols),
+            sample,
+            "Channels",
+            "PP",
+            |v| format!("{v}"),
+            "Phase (deg)",
+            -180.0,
+            180.0,
+            9,
+            |v| ((v + 180.0) / 360.0) as f64,
+            |v| format!("{:.0}", v),
+            spikes,
+        ),
+    }
+}
+
 pub fn plot_spectrum_heatmaps<P: AsRef<Path>>(
     output_path: P,
     spectrum_data: &[Vec<Complex<f32>>],
     sigma: f32,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if spectrum_data.is_empty() || spectrum_data[0].is_empty() {
-        return Err("Spectrum data for heatmap is empty".into());
-    }
-
-    let panel_width = 610u32;
-    let total_width = panel_width * 2;
-    let total_height = 384u32;
-    let root =
-        BitMapBackend::new(output_path.as_ref(), (total_width, total_height)).into_drawing_area();
+) -> Result<(), Box<dyn Error>> {
+    let root = PlotBitmap::new(output_path.as_ref(), (1220, 384))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
-    let (left_area, right_area) = root.split_horizontally(panel_width);
-
-    // --- Amplitude Heatmap ---
-    let amplitudes_2d: Vec<Vec<f32>> = spectrum_data
-        .iter()
-        .map(|row| row.iter().map(|c| c.norm()).collect())
-        .collect();
-    let blurred_amplitudes = gaussian_blur_2d(&amplitudes_2d, sigma);
-    let max_amp = blurred_amplitudes
-        .iter()
-        .flatten()
-        .cloned()
-        .fold(0.0, f32::max);
-    let min_amp = blurred_amplitudes
-        .iter()
-        .flatten()
-        .cloned()
-        .fold(f32::MAX, f32::min);
-
-    draw_heatmap_with_colorbar(
-        &left_area,
-        &blurred_amplitudes,
-        "Channels",
-        "PP",
-        |v| format!("{v}"),
-        "Amplitude (a.u.)",
-        min_amp,
-        max_amp,
-        5,
-        |v| {
-            if max_amp > min_amp {
-                ((v - min_amp) / (max_amp - min_amp)) as f64
-            } else {
-                0.0
-            }
-        },
-        |v| format!("{:.1e}", v),
-        &[],
-    )?;
-
-    // --- Phase Heatmap ---
-    let phases_2d: Vec<Vec<f32>> = spectrum_data
-        .iter()
-        .map(|row| row.iter().map(|c| safe_arg(c).to_degrees()).collect())
-        .collect();
-    let blurred_phases = gaussian_blur_2d(&phases_2d, sigma);
-
-    draw_heatmap_with_colorbar(
-        &right_area,
-        &blurred_phases,
-        "Channels",
-        "PP",
-        |v| format!("{v}"),
-        "Phase (deg)",
-        -180.0,
-        180.0,
-        9,
-        |v| ((v + 180.0) / 360.0) as f64,
-        |v| format!("{:.0}", v),
-        &[],
-    )?;
-
+    let (left, right) = root.split_horizontally(610);
+    draw_spectrum_panel(&left, spectrum_data, sigma, SpectrumPanel::Amplitude, &[])?;
+    draw_spectrum_panel(&right, spectrum_data, sigma, SpectrumPanel::Phase, &[])?;
     root.present()?;
-    compress_png(output_path.as_ref());
     Ok(())
 }
 
@@ -2905,92 +2972,47 @@ pub fn plot_spectrum_amplitude_heatmap<P: AsRef<Path>>(
     output_path: P,
     spectrum_data: &[Vec<Complex<f32>>],
     sigma: f32,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if spectrum_data.is_empty() || spectrum_data[0].is_empty() {
-        return Err("Spectrum data for heatmap is empty".into());
-    }
-
-    let root = BitMapBackend::new(output_path.as_ref(), (915, 576)).into_drawing_area();
-    root.fill(&WHITE)?;
-
-    let amplitudes_2d: Vec<Vec<f32>> = spectrum_data
-        .iter()
-        .map(|row| row.iter().map(|c| c.norm()).collect())
-        .collect();
-    let blurred_amplitudes = gaussian_blur_2d(&amplitudes_2d, sigma);
-    let max_amp = blurred_amplitudes
-        .iter()
-        .flatten()
-        .cloned()
-        .fold(0.0, f32::max);
-    let min_amp = blurred_amplitudes
-        .iter()
-        .flatten()
-        .cloned()
-        .fold(f32::MAX, f32::min);
-
-    draw_heatmap_with_colorbar(
-        &root,
-        &blurred_amplitudes,
-        "Channels",
-        "PP",
-        |v| format!("{v}"),
-        "Amplitude (a.u.)",
-        min_amp,
-        max_amp,
-        5,
-        |v| {
-            if max_amp > min_amp {
-                ((v - min_amp) / (max_amp - min_amp)) as f64
-            } else {
-                0.0
-            }
-        },
-        |v| format!("{:.1e}", v),
-        &[],
-    )?;
-
-    root.present()?;
-    compress_png(output_path.as_ref());
-    Ok(())
+) -> Result<(), Box<dyn Error>> {
+    plot_spectrum_amplitude_heatmap_with_spikes(output_path, spectrum_data, sigma, &[])
 }
 
 pub fn plot_spectrum_phase_heatmap<P: AsRef<Path>>(
     output_path: P,
     spectrum_data: &[Vec<Complex<f32>>],
     sigma: f32,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if spectrum_data.is_empty() || spectrum_data[0].is_empty() {
-        return Err("Spectrum data for heatmap is empty".into());
-    }
+) -> Result<(), Box<dyn Error>> {
+    plot_spectrum_phase_heatmap_with_spikes(output_path, spectrum_data, sigma, &[])
+}
 
-    let root = BitMapBackend::new(output_path.as_ref(), (915, 576)).into_drawing_area();
+fn save_spectrum_panel(
+    path: &Path,
+    data: &[Vec<Complex<f32>>],
+    sigma: f32,
+    panel: SpectrumPanel,
+    spikes: &[usize],
+) -> Result<(), Box<dyn Error>> {
+    let root = PlotBitmap::new(path, (915, 576))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
-
-    let phases_2d: Vec<Vec<f32>> = spectrum_data
-        .iter()
-        .map(|row| row.iter().map(|c| safe_arg(c).to_degrees()).collect())
-        .collect();
-    let blurred_phases = gaussian_blur_2d(&phases_2d, sigma);
-
-    draw_heatmap_with_colorbar(
-        &root,
-        &blurred_phases,
-        "Channels",
-        "PP",
-        |v| format!("{v}"),
-        "Phase (deg)",
-        -180.0,
-        180.0,
-        9,
-        |v| ((v + 180.0) / 360.0) as f64,
-        |v| format!("{:.0}", v),
-        &[],
-    )?;
-
+    draw_spectrum_panel(&root, data, sigma, panel, spikes)?;
     root.present()?;
-    compress_png(output_path.as_ref());
     Ok(())
+}
+
+pub(crate) fn plot_spectrum_pair(
+    amplitude: &Path,
+    phase: &Path,
+    data: &[Vec<Complex<f32>>],
+    spikes: &[usize],
+) -> Result<(), Box<dyn Error>> {
+    render_batch(
+        &[
+            (amplitude, SpectrumPanel::Amplitude),
+            (phase, SpectrumPanel::Phase),
+        ],
+        |&(path, panel)| save_spectrum_panel(path, data, 0.0, panel, spikes),
+    )
 }
 
 pub fn plot_complex_scatter<P: AsRef<Path>>(
@@ -3023,7 +3045,9 @@ pub fn plot_complex_scatter<P: AsRef<Path>>(
     let y_min = (min_imag - imag_margin) as f64;
     let y_max = (max_imag + imag_margin) as f64;
 
-    let root = BitMapBackend::new(output_path.as_ref(), (1000, 1000)).into_drawing_area();
+    let root = PlotBitmap::new(output_path.as_ref(), (1000, 1000))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     let mut chart = ChartBuilder::on(&root)
@@ -3064,7 +3088,6 @@ pub fn plot_complex_scatter<P: AsRef<Path>>(
     chart.draw_series(std::iter::once(Circle::new((0.0, 0.0), 6, RED.filled())))?;
 
     root.present()?;
-    compress_png(output_path.as_ref());
     Ok(())
 }
 
@@ -3093,7 +3116,9 @@ pub fn plot_amp_phase_scatter<P: AsRef<Path>>(
     let y_min = -180.0f64;
     let y_max = 180.0f64;
 
-    let root = BitMapBackend::new(output_path.as_ref(), (1000, 600)).into_drawing_area();
+    let root = PlotBitmap::new(output_path.as_ref(), (1000, 600))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     let mut chart = ChartBuilder::on(&root)
@@ -3131,7 +3156,6 @@ pub fn plot_amp_phase_scatter<P: AsRef<Path>>(
         .draw()?;
 
     root.present()?;
-    compress_png(output_path.as_ref());
     Ok(())
 }
 
@@ -3156,7 +3180,7 @@ pub fn plot_complex_histograms<P: AsRef<Path>, Q: AsRef<Path>>(
 
     let log_path = log_output_path.as_ref();
 
-    let root = BitMapBackend::new(output_path.as_ref(), (1600, 900)).into_drawing_area();
+    let root = PlotBitmap::new(output_path.as_ref(), (1600, 900)).into_drawing_area();
     root.fill(&WHITE)?;
     let (upper, lower) = root.split_vertically(450);
     let (left, right) = upper.split_horizontally(800);
@@ -3169,13 +3193,14 @@ pub fn plot_complex_histograms<P: AsRef<Path>, Q: AsRef<Path>>(
         plot_phase_histogram_panel(&lower_right, phase_values)?,
     ];
 
+    root.present()?;
     write_histogram_report(&reports, log_path)?;
 
     Ok(())
 }
 
 fn plot_histogram_panel(
-    area: &DrawingArea<BitMapBackend, Shift>,
+    area: &DrawingArea<PlotBitmap<'_>, Shift>,
     label: &str,
     values: &[f32],
 ) -> Result<HistogramReport, Box<dyn std::error::Error>> {
@@ -3238,7 +3263,7 @@ fn plot_histogram_panel(
 }
 
 fn plot_phase_histogram_panel(
-    area: &DrawingArea<BitMapBackend, Shift>,
+    area: &DrawingArea<PlotBitmap<'_>, Shift>,
     phase_values: &[f32],
 ) -> Result<HistogramReport, Box<dyn std::error::Error>> {
     let values_rad: Vec<f64> = phase_values.iter().map(|&v| v as f64).collect();
@@ -3316,7 +3341,9 @@ pub fn plot_cross_section(
     delta_ra_mas: f64,
     delta_dec_mas: f64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let root = BitMapBackend::new(output_path, (1000, 700)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (1000, 700))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
 
     let (h_min, h_max) = horizontal_data
@@ -3358,7 +3385,7 @@ pub fn plot_cross_section(
                 .map(|(x, y)| (*x, (*y / max_intensity) as f64)),
             &BLUE,
         ))?
-        .label("RA Cross-section")
+        .label("East (l)")
         .legend(|(x, y)| PathElement::new(vec![(x, y), (x + 20, y)], BLUE.filled()));
 
     chart
@@ -3368,7 +3395,7 @@ pub fn plot_cross_section(
                 .map(|(x, y)| (*x, (*y / max_intensity) as f64)),
             &RED,
         ))?
-        .label("Dec Cross-section")
+        .label("North (m)")
         .legend(|(x, y)| PathElement::new(vec![(x, y), (x + 20, y)], RED.filled()));
 
     chart
@@ -3383,19 +3410,18 @@ pub fn plot_cross_section(
     let mut y_pos = root.get_pixel_range().1.start + 20;
 
     root.draw(&Text::new(
-        format!("ΔRA: {:.3} mas", delta_ra_mas),
+        format!("l = {:.3} mas", delta_ra_mas),
         (x_pos, y_pos),
         text_style.clone(),
     ))?;
     y_pos += 25;
     root.draw(&Text::new(
-        format!("ΔDec: {:.3} mas", delta_dec_mas),
+        format!("m = {:.3} mas", delta_dec_mas),
         (x_pos, y_pos),
         text_style.clone(),
     ))?;
 
     root.present()?;
-    compress_png(output_path);
     Ok(())
 }
 
@@ -3403,10 +3429,11 @@ pub fn plot_uv_coverage<P: AsRef<Path>>(
     output_path: P,
     uv_data: &[(f32, f32)],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let root = BitMapBackend::new(output_path.as_ref(), (800, 800)).into_drawing_area();
+    let root = PlotBitmap::new(output_path.as_ref(), (800, 800)).into_drawing_area();
     root.fill(&WHITE)?;
 
     if uv_data.is_empty() {
+        root.present()?;
         return Ok(());
     }
 
@@ -3421,10 +3448,6 @@ pub fn plot_uv_coverage<P: AsRef<Path>>(
         .y_label_area_size(80)
         .build_cartesian_2d(-max_abs..max_abs, -max_abs..max_abs)?;
 
-    let u_values: Vec<f32> = uv_data.iter().map(|&(u, _)| u).collect();
-    let v_values: Vec<f64> = uv_data.iter().map(|&(_, v)| v as f64).collect();
-    let mirrored_u: Vec<f32> = u_values.iter().map(|&value| -value).collect();
-    let mirrored_v: Vec<f64> = v_values.iter().map(|&value| -value).collect();
     let (plot_x, plot_y) = chart.plotting_area().get_pixel_range();
     let bitmap_width = plot_x.len().max(1) as u32;
     let bitmap_height = plot_y.len().max(1) as u32;
@@ -3433,8 +3456,7 @@ pub fn plot_uv_coverage<P: AsRef<Path>>(
         scatter_buffer,
         bitmap_width,
         bitmap_height,
-        &u_values,
-        &v_values,
+        uv_data.iter().map(|&(u, v)| (u as f64, v as f64)),
         (-(max_abs as f64), max_abs as f64),
         (-(max_abs as f64), max_abs as f64),
         (0, 0, 255),
@@ -3445,8 +3467,7 @@ pub fn plot_uv_coverage<P: AsRef<Path>>(
         scatter_buffer,
         bitmap_width,
         bitmap_height,
-        &mirrored_u,
-        &mirrored_v,
+        uv_data.iter().map(|&(u, v)| (-u as f64, -v as f64)),
         (-(max_abs as f64), max_abs as f64),
         (-(max_abs as f64), max_abs as f64),
         (255, 0, 0),
@@ -3493,17 +3514,22 @@ pub fn plot_uv_tracks<P: AsRef<Path>>(
         center_frequency_hz,
         uv_mode,
     )?;
-    let output = std::io::BufWriter::new(std::fs::File::create(output_path)?);
-    let mut encoder = png::Encoder::new(output, SIZE.0, SIZE.1);
+    let mut output = std::io::BufWriter::new(std::fs::File::create(output_path)?);
+    let mut encoder = png::Encoder::new(&mut output, SIZE.0, SIZE.1);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     // Coverage plots have long solid-color runs. The lossless fast encoder
     // avoids applying adaptive filters to every scanline.
     encoder.set_compression(png::Compression::Fast);
-    encoder.set_filter(png::FilterType::NoFilter);
+    encoder.set_filter(if crate::plot_bitmap::legacy_png() {
+        png::FilterType::NoFilter
+    } else {
+        png::FilterType::Paeth
+    });
     let mut writer = encoder.write_header()?;
     writer.write_image_data(&pixels)?;
     writer.finish()?;
+    output.flush()?;
     Ok(())
 }
 
@@ -3971,7 +3997,7 @@ pub fn frequency_plane_msb(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let width = 1400;
     let height = 1000;
-    let root = BitMapBackend::new(output_path, (width, height)).into_drawing_area();
+    let root = PlotBitmap::new(output_path, (width, height)).into_drawing_area();
     root.fill(&WHITE)?;
 
     let (left_area, right_area) = root.split_horizontally(width / 2);
@@ -4040,7 +4066,7 @@ pub fn frequency_plane_msb(
         .y_desc("Phase")
         .y_label_formatter(&|y| format!("{:.0}", y))
         .y_labels(6)
-        .label_style(("sans-serif ", 30))
+        .label_style(fringe_font(30))
         .draw()?;
     phase_chart.draw_series(LineSeries::new(
         c_band_phase_profile.iter().cloned(),
@@ -4075,7 +4101,7 @@ pub fn frequency_plane_msb(
         .x_labels(7)
         .y_labels(7)
         .axis_style(BLACK.stroke_width(1))
-        .label_style(("sans-serif ", 30))
+        .label_style(fringe_font(30))
         .x_label_formatter(&|y| format!("{:.0}", y))
         .y_label_formatter(&|y| format!("{:.1e}", y))
         .draw()?;
@@ -4112,7 +4138,7 @@ pub fn frequency_plane_msb(
         .x_labels(7)
         //.y_labels(7)
         .axis_style(BLACK.stroke_width(1))
-        .label_style(("sans-serif ", 30))
+        .label_style(fringe_font(30))
         .y_label_formatter(&|y| format!("{:.1e}", y))
         .draw()?;
     rate_chart.draw_series(LineSeries::new(
@@ -4155,7 +4181,7 @@ pub fn frequency_plane_msb(
         .y_labels(7)
         .x_label_formatter(&|y| format!("{:.0}", y))
         .y_label_formatter(&|y| format!("{:.1}", y))
-        .label_style(("sans-serif ", 30))
+        .label_style(fringe_font(30))
         .draw()?;
 
     let resolution = 400;
@@ -4192,18 +4218,7 @@ pub fn frequency_plane_msb(
         .set_label_area_size(LabelAreaPosition::Bottom, 25)
         .build_cartesian_2d(0.0..1.0, 0.0..max_amplitude)?;
 
-    let steps = 100;
-    for i in 0..steps {
-        let value = i as f64 / (steps - 1) as f64;
-        let color = HSLColor((1.0 - value) * 0.7, 1.0, 0.5);
-        colorbar.draw_series(std::iter::once(Rectangle::new(
-            [
-                (0.0, value * max_amplitude),
-                (1.0, (value + 1.0 / steps as f64) * max_amplitude),
-            ],
-            color.filled(),
-        )))?;
-    }
+    colorbar.draw_series(amplitude_colorbar(max_amplitude))?;
 
     colorbar
         .configure_mesh()
@@ -4211,13 +4226,13 @@ pub fn frequency_plane_msb(
         .disable_y_mesh()
         .disable_x_axis()
         .y_labels(7)
-        .y_label_style(("sans-serif ", 30))
+        .y_label_style(fringe_font(30))
         .y_label_formatter(&|v| format!("{:.1e}", v))
         .draw()?;
 
     // 5. Stats
-    let font_large = ("sans-serif ", 35).into_font();
-    let font_small = ("sans-serif ", 25).into_font(); // Smaller font
+    let font_large = fringe_font(35);
+    let font_small = fringe_font(25); // Smaller font
     let left_x = 30;
     let right_x = stats_area.get_pixel_range().0.len() as i32 - 30;
     let mut y = 20;
@@ -4344,7 +4359,9 @@ pub fn plot_spike34_frequency_spectrum_with_phase<P: AsRef<Path>>(
         (min_value - margin, max_value + margin)
     };
 
-    let root = BitMapBackend::new(output_path.as_ref(), (1200, 800)).into_drawing_area();
+    let root = PlotBitmap::new(output_path.as_ref(), (1200, 800))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
     let (amp_area, phase_area) = root.split_vertically(400);
 
@@ -4448,7 +4465,6 @@ pub fn plot_spike34_frequency_spectrum_with_phase<P: AsRef<Path>>(
         .draw()?;
 
     root.present()?;
-    compress_png(output_path.as_ref());
     Ok(())
 }
 
@@ -4471,7 +4487,9 @@ pub fn plot_spike34_delay_time_offset_phase_heatmap<P: AsRef<Path>>(
     {
         return Err("spike34 delay/time-offset heatmap has inconsistent dimensions".into());
     }
-    let root = BitMapBackend::new(output_path.as_ref(), (1400, 1120)).into_drawing_area();
+    let root = PlotBitmap::new(output_path.as_ref(), (1400, 1120))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
     let (before_area, after_area) = root.split_vertically(560);
     let before_plot = before_area.margin(42, 0, 0, 0);
@@ -4488,49 +4506,24 @@ pub fn plot_spike34_delay_time_offset_phase_heatmap<P: AsRef<Path>>(
         (20, 25),
         ("sans-serif", 26).into_font(),
     ))?;
-    let time_formatter = |v: &usize| format!("{:.0}", *v as f32 * effective_integ_time);
-    let make_phase = |data: &[Vec<Complex<f32>>]| -> Vec<Vec<f32>> {
-        data.iter()
-            .map(|row| {
-                row.iter()
-                    .map(|value| safe_arg(value).to_degrees())
-                    .collect()
-            })
-            .collect()
-    };
-    let before_phase = make_phase(before);
-    let after_phase = make_phase(after);
-    draw_heatmap_with_colorbar(
-        &before_plot,
-        &before_phase,
-        "Channels",
-        "Elapsed time [s]",
-        time_formatter,
-        "Phase (deg)",
-        -180.0,
-        180.0,
-        9,
-        |v| ((v + 180.0) / 360.0) as f64,
-        |v| format!("{v:.0}"),
-        spike_channels,
-    )?;
-    let after_time_formatter = |v: &usize| format!("{:.0}", *v as f32 * effective_integ_time);
-    draw_heatmap_with_colorbar(
-        &after_plot,
-        &after_phase,
-        "Channels",
-        "Elapsed time [s]",
-        after_time_formatter,
-        "Phase (deg)",
-        -180.0,
-        180.0,
-        9,
-        |v| ((v + 180.0) / 360.0) as f64,
-        |v| format!("{v:.0}"),
-        spike_channels,
-    )?;
+    for (area, data) in [(&before_plot, before), (&after_plot, after)] {
+        draw_heatmap_with_colorbar(
+            area,
+            (data.len(), data[0].len()),
+            |row, column| safe_arg(&data[row][column]).to_degrees(),
+            "Channels",
+            "Elapsed time [s]",
+            |v| format!("{:.0}", *v as f32 * effective_integ_time),
+            "Phase (deg)",
+            -180.0,
+            180.0,
+            9,
+            |v| ((v + 180.0) / 360.0) as f64,
+            |v| format!("{v:.0}"),
+            spike_channels,
+        )?;
+    }
     root.present()?;
-    compress_png(output_path.as_ref());
     Ok(())
 }
 
@@ -4621,7 +4614,9 @@ pub fn plot_spike34_fit_residual<P: AsRef<Path>>(
         .collect();
     let (rate_min, rate_max) = bounds(&rate_bounds_series, (-1.0e-3, 1.0e-3), 1.0e-6);
 
-    let root = BitMapBackend::new(output_path.as_ref(), (1400, 1400)).into_drawing_area();
+    let root = PlotBitmap::new(output_path.as_ref(), (1400, 1400))
+        .with_legacy_compression(CompressQuality::High)
+        .into_drawing_area();
     root.fill(&WHITE)?;
     let areas = root.split_evenly((4, 1));
     let mut phase_chart = ChartBuilder::on(&areas[0])
@@ -4825,7 +4820,6 @@ pub fn plot_spike34_fit_residual<P: AsRef<Path>>(
             .draw()?;
     }
     root.present()?;
-    compress_png(output_path.as_ref());
     Ok(())
 }
 
@@ -4835,53 +4829,13 @@ pub fn plot_spectrum_amplitude_heatmap_with_spikes<P: AsRef<Path>>(
     sigma: f32,
     spike_channels: &[usize],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if spectrum_data.is_empty() || spectrum_data[0].is_empty() {
-        return Err("Spectrum data for heatmap is empty".into());
-    }
-
-    let root = BitMapBackend::new(output_path.as_ref(), (915, 576)).into_drawing_area();
-    root.fill(&WHITE)?;
-
-    let amplitudes_2d: Vec<Vec<f32>> = spectrum_data
-        .iter()
-        .map(|row| row.iter().map(|c| c.norm()).collect())
-        .collect();
-    let blurred_amplitudes = gaussian_blur_2d(&amplitudes_2d, sigma);
-    let max_amp = blurred_amplitudes
-        .iter()
-        .flatten()
-        .cloned()
-        .fold(0.0, f32::max);
-    let min_amp = blurred_amplitudes
-        .iter()
-        .flatten()
-        .cloned()
-        .fold(f32::MAX, f32::min);
-
-    draw_heatmap_with_colorbar(
-        &root,
-        &blurred_amplitudes,
-        "Channels",
-        "PP",
-        |v| format!("{v}"),
-        "Amplitude (a.u.)",
-        min_amp,
-        max_amp,
-        5,
-        |v| {
-            if max_amp > min_amp {
-                ((v - min_amp) / (max_amp - min_amp)) as f64
-            } else {
-                0.0
-            }
-        },
-        |v| format!("{:.1e}", v),
+    save_spectrum_panel(
+        output_path.as_ref(),
+        spectrum_data,
+        sigma,
+        SpectrumPanel::Amplitude,
         spike_channels,
-    )?;
-
-    root.present()?;
-    compress_png(output_path.as_ref());
-    Ok(())
+    )
 }
 
 pub fn plot_spectrum_phase_heatmap_with_spikes<P: AsRef<Path>>(
@@ -4890,35 +4844,114 @@ pub fn plot_spectrum_phase_heatmap_with_spikes<P: AsRef<Path>>(
     sigma: f32,
     spike_channels: &[usize],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if spectrum_data.is_empty() || spectrum_data[0].is_empty() {
-        return Err("Spectrum data for heatmap is empty".into());
+    save_spectrum_panel(
+        output_path.as_ref(),
+        spectrum_data,
+        sigma,
+        SpectrumPanel::Phase,
+        spike_channels,
+    )
+}
+
+#[cfg(test)]
+mod raster_tests {
+    use super::*;
+
+    #[test]
+    fn regular_grid_matches_per_pixel_floor_mapping_in_both_directions() {
+        for (width, height, cols, rows) in [
+            (6u32, 7u32, 3usize, 2usize),
+            (2, 3, 17, 11),
+            (1, 1, 7, 4),
+            (7, 8, 1, 1),
+        ] {
+            for flip_x in [false, true] {
+                for flip_y in [false, true] {
+                    let rgb =
+                        rasterize_rgb_grid(width, height, cols, rows, flip_x, flip_y, |x, y| {
+                            (x as u8, y as u8, 123)
+                        });
+                    let mut expected = Vec::new();
+                    for py in 0..height {
+                        for px in 0..width {
+                            let x = px as usize * (cols - 1) / (width - 1).max(1) as usize;
+                            let y = py as usize * (rows - 1) / (height - 1).max(1) as usize;
+                            let x = if flip_x { cols - 1 - x } else { x };
+                            let y = if flip_y { rows - 1 - y } else { y };
+                            expected.extend([x as u8, y as u8, 123]);
+                        }
+                    }
+                    assert_eq!(rgb, expected);
+                }
+            }
+        }
+        assert!(rasterize_rgb_grid(1, 1, 0, 1, false, false, |_, _| unreachable!()).is_empty());
     }
 
-    let root = BitMapBackend::new(output_path.as_ref(), (915, 576)).into_drawing_area();
-    root.fill(&WHITE)?;
+    #[test]
+    fn irregular_grid_preserves_log_axis_edges_white_margins_and_per_pixel_overlays() {
+        let rgb = rasterize_rgb_grid_on_axes_with_overlay(
+            6,
+            3,
+            &[3.0, 2.0, 0.0],
+            &[1.0, 2.0, 5.0],
+            &[10f32, 11.0, 20.0, 21.0],
+            (-1.0, 4.0),
+            (1.0, 4.0),
+            true,
+            &|_, _, px, py, _, _| (px == 2 && py == 0).then_some((42, 42, 42)),
+            &|v| (v as u8, v as u8, v as u8),
+        );
+        let values = [
+            255, 21, 42, 21, 20, 255, 255, 21, 21, 21, 20, 255, 255, 11, 11, 11, 10, 255,
+        ];
+        assert_eq!(
+            rgb,
+            values.into_iter().flat_map(|v| [v; 3]).collect::<Vec<_>>()
+        );
+    }
 
-    let phases_2d: Vec<Vec<f32>> = spectrum_data
-        .iter()
-        .map(|row| row.iter().map(|c| safe_arg(c).to_degrees()).collect())
-        .collect();
-    let blurred_phases = gaussian_blur_2d(&phases_2d, sigma);
+    #[test]
+    fn sampled_peak_includes_hidden_cells_without_evaluating_the_grid_twice() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = AtomicUsize::new(0);
+        let samples = |x: f64, _y: f64| if x == 1.0 { 9.0 } else { 3.0 };
+        let actual =
+            build_sampled_heatmap_rgb_buffer(2, 3, 3, 2, 0.0, 2.0, 0.0, 1.0, None, &|x, y| {
+                count.fetch_add(1, Ordering::Relaxed);
+                samples(x, y)
+            });
+        assert_eq!(count.load(Ordering::Relaxed), 6);
+        let expected =
+            build_sampled_heatmap_rgb_buffer(2, 3, 3, 2, 0.0, 2.0, 0.0, 1.0, Some(9.0), &samples);
+        assert_eq!(actual, expected);
+    }
 
-    draw_heatmap_with_colorbar(
-        &root,
-        &blurred_phases,
-        "Channels",
-        "PP",
-        |v| format!("{v}"),
-        "Phase (deg)",
-        -180.0,
-        180.0,
-        9,
-        |v| ((v + 180.0) / 360.0) as f64,
-        |v| format!("{:.0}", v),
-        spike_channels,
-    )?;
+    #[test]
+    fn overlapping_scatter_points_keep_the_same_rounded_alpha_blend() {
+        let points = [(0.5, 0.5), (0.5, 0.5), (1.0, 0.0), (f64::NAN, 0.5)];
+        let rgb = rasterize_scatter_layer_rgb_buffer(
+            vec![255; 27],
+            3,
+            3,
+            points.into_iter(),
+            (0., 1.),
+            (0., 1.),
+            (0, 0, 255),
+            0.4,
+            0,
+        );
+        assert_eq!(&rgb[12..15], &[92, 92, 255]);
+        assert_eq!(&rgb[24..27], &[153, 153, 255]);
+        assert_eq!(&rgb[0..3], &[255; 3]);
+    }
 
-    root.present()?;
-    compress_png(output_path.as_ref());
-    Ok(())
+    #[test]
+    fn invalid_spectrum_does_not_leave_a_truncated_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("spectrum.png");
+        let data = [vec![Complex::new(1.0, 2.0)], vec![]];
+        assert!(plot_spectrum_heatmaps(&output, &data, 0.0).is_err());
+        assert!(!output.exists());
+    }
 }

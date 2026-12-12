@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import textwrap
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -523,6 +524,8 @@ def savefig(fig, path: Path, pngquant: bool) -> None:
     save_kwargs = {"dpi": 160}
     if path.suffix.lower() == ".ps":
         save_kwargs["orientation"] = "landscape"
+    if path.suffix.lower() == ".png" and os.getenv("FRINZ_PNG_MODE") != "legacy":
+        save_kwargs["pil_kwargs"] = {"compress_level": 1}
     fig.savefig(path, **save_kwargs)
     compress_png(path, enabled=pngquant)
 
@@ -1268,8 +1271,8 @@ Output extensions:
   --ext accepts one or more extensions. Example: --ext png eps ps
 
 PNG compression:
-  PNG outputs are compressed by pngquant by default when the pngquant command is
-  available. Use --no-pngquant to keep matplotlib PNG files uncompressed.
+  PNG output uses fast lossless compression. Use --pngquant for palette
+  conversion. FRINZ_PNG_MODE=legacy restores the previous default.
 
 Example:
   tools/frinZinband.py
@@ -1293,7 +1296,10 @@ Example:
     p.add_argument("--ext", nargs="+", default=["png"], help="Graph extension(s): png, pdf, ps, eps, jpg, ... Example: --ext eps ps")
     p.add_argument("--output-prefix", type=Path, help="Output prefix [default: derived from xdata]")
     p.add_argument("--nofig", action="store_true", help="Do not show figures interactively")
-    p.add_argument("--no-pngquant", action="store_true", help="Do not compress PNG outputs with pngquant")
+    compression = p.add_mutually_exclusive_group()
+    compression.add_argument("--pngquant", action="store_true", help="Reduce PNG colors using pngquant")
+    compression.add_argument("--no-pngquant", dest="pngquant", action="store_false", help="Skip palette conversion")
+    p.set_defaults(pngquant=os.getenv("FRINZ_PNG_MODE") == "legacy")
     if len(sys.argv) == 1:
         p.print_help()
         raise SystemExit(0)
@@ -1363,7 +1369,7 @@ def main() -> None:
         "amp_target",
         exts,
         show=not args.nofig,
-        pngquant=not args.no_pngquant,
+        pngquant=args.pngquant,
     )
     plot_source_amplitude_timeseries(
         c_cal,
@@ -1375,7 +1381,7 @@ def main() -> None:
         "amp_calib",
         exts,
         show=not args.nofig,
-        pngquant=not args.no_pngquant,
+        pngquant=args.pngquant,
     )
     plot_band_amplitude_comparison(
         x_target,
@@ -1388,7 +1394,7 @@ def main() -> None:
         out_prefix,
         exts,
         show=not args.nofig,
-        pngquant=not args.no_pngquant,
+        pngquant=args.pngquant,
     )
     plot_band_amplitude_comparison(
         c_target,
@@ -1401,7 +1407,7 @@ def main() -> None:
         out_prefix,
         exts,
         show=not args.nofig,
-        pngquant=not args.no_pngquant,
+        pngquant=args.pngquant,
     )
     plot_channel_lightcurves(
         c_flux,
@@ -1411,10 +1417,10 @@ def main() -> None:
         show=not args.nofig,
         ref=ref,
         snr_min=args.snr,
-        pngquant=not args.no_pngquant,
+        pngquant=args.pngquant,
     )
-    plot_channel_spectra(c_flux, x_flux, out_prefix, exts, show=not args.nofig, ref=ref, pngquant=not args.no_pngquant)
-    plot_dynamic(c_flux, x_flux, out_prefix, exts, show=not args.nofig, ref=ref, mjd0=mjd0, pngquant=not args.no_pngquant)
+    plot_channel_spectra(c_flux, x_flux, out_prefix, exts, show=not args.nofig, ref=ref, pngquant=args.pngquant)
+    plot_dynamic(c_flux, x_flux, out_prefix, exts, show=not args.nofig, ref=ref, mjd0=mjd0, pngquant=args.pngquant)
 
     print(f"Output prefix: {out_prefix}")
     print(f"MJD ref: {ref}")

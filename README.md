@@ -423,6 +423,11 @@ amp_series_percent = np.loadtxt("add_plot.tsv", delimiter="\t", usecols=1,
 Python標準の `float` は64 bitです。Ampは `np.float32` を指定して読み込んでください。復元した値を使う計算結果の一致には、計算で使う型・式・演算順序も揃える必要があります。
 
 #### Plotting
+
+PNGは標準で描画したRGB画素をそのまま可逆圧縮し、1回で保存します。減色による色の変化を避けられますが、以前よりファイルが大きくなることがあります。解像度や出力名は変更していません。
+
+過去のPNGのバイト列を再現したい場合は、同じフォントと圧縮ツールを使って `FRINZ_PNG_MODE=legacy frinZ --input data.cor --plot` を実行してください。`frinZtable` と `pulsar_gating` のPNG保存でも同じ環境変数が使えます。`tools/frinZinband.py` では `--pngquant` で減色を指定できます。[描画速度の計測結果と画素の比較手順](docs/frinz-plots.md)を参照してください。
+
 ```bash
 # Generate fringe plots
 frinZ --input data.cor --plot
@@ -486,6 +491,14 @@ pulsar_gating --input data.cor \
 
 # Unknown pulsar mode (period/DM estimated from data)
 pulsar_gating --input data.cor --bins 128 --amp-threshold 0.015
+
+# Search for the missing parameter
+pulsar_gating --input data.cor --period 0.253 --estimate-dm
+pulsar_gating --input data.cor --dm 26.7
+
+# Evaluate sensitivity to period/DM and measure time-block scatter at the nominal gate
+pulsar_gating --input data.cor --period 0.253 --dm 26.7 \
+  --period-grid 0.2529:0.2531:9 --dm-grid 20:34:8 --noise-block-seconds 30
 ```
 
 Build or run `pulsar_gating` from the local-only tools package:
@@ -496,27 +509,42 @@ cargo build -p frinZ-tools --bin pulsar_gating --release
 cargo run -p frinZ-tools --bin pulsar_gating --release -- --help
 ```
 
-`pulsar_gating` creates outputs under `frinZ/pulsar_gating/` next to the input `.cor`.
+`pulsar_gating` creates outputs under `frinZ/pulsar_gating/<input-stem>/` next to the input `.cor`. Progress goes to stderr, including sector counts, search trials, grid trials, and time blocks.
 
 #### Modes
 
-- **Known mode** (`--period` required, `--dm` optional): Performs dedispersion (if DM is given), fold, on/off pulse bin selection, and gated spectrum/profile products.
-- **Unknown mode** (`--period` omitted): Estimates period from detected-amplitude FFT peaks with fringe-spacing diagnostics, estimates DM from a dedispersion scan, writes handoff parameters, then automatically runs known mode with estimated values.
+- With `--period`, the pipeline folds at that period and gates on the folded profile. `--dm` applies the supplied DM and `--estimate-dm` searches for DM. With period alone, the pipeline folds at zero dispersion correction.
+- With `--period` omitted, the pipeline estimates period from detected-amplitude FFT peaks with fringe-spacing diagnostics. It uses a supplied `--dm` during period search, or estimates DM after finding a period. The handoff records the parameters used for gating.
 
 #### Core algorithm flow
 
-1. Read `.cor` sectors using their measured integration times, without cadence rounding.
+1. Read `.cor` sector timestamps and effective integration times. Fold using recorded midpoints and weight by effective exposure. For older files with all timestamp fields unset, the tool reports its fallback to cumulative exposure.
 2. Detect narrowband RFI and build channel-wise detected-amplitude time series.
 3. Find significant amplitude FFT peaks. Fringe rate peak spacing is a diagnostic candidate and requires at least three peaks; gaps may contain missing harmonics.
-4. Compare each candidate, its half period, and its double period. Refine using evidence for a folded profile against a constant model, penalizing the number of fitted phase means (BIC gain must exceed 10). Unknown-mode FFT requires uniform cadence and at least 16 sectors.
+4. Compare each candidate, its half period, and its double period. Refine using evidence for a folded profile against a constant model, penalizing the number of fitted phase means (BIC gain must exceed 10). The period FFT requires uniform spacing between sector midpoints and at least 16 sectors.
 5. Estimate DM with a coarse/fine dedispersion scan using a common valid time interval for every trial in each grid. A separate sub-band phase fit provides diagnostics; its R² does not validate the selected scan DM.
 6. Run known-mode gating with the selected parameters.
 
-Dedispersion interpolates detected amplitudes, preserving exact endpoints. Full-band time samples that cannot be reconstructed are missing, and empty phase bins are `NaN`. Fold and phase heatmaps use integration-time weighted means, applying the weight once. `*_profile.csv` includes `exposure_s`; on/off selection uses observed bins and reserves at least two off bins (`--bins` must be at least 3).
+Dedispersion interpolates detected amplitudes, preserving exact endpoints and gaps. Full-band time samples that cannot be reconstructed are missing, and empty phase bins are `NaN`. Fold and phase heatmaps weight each sample once by effective exposure. `*_profile.csv` includes `exposure_s`. On/off selection uses observed bins and reserves at least two off bins (`--bins` must be at least 3).
 
 `*_gated_visibilities.csv` separately records complex on/off means and their difference, with channel-specific exposure weights. Dispersion shifts the gate applied to original complex samples rather than interpolating their fringe phase. Original residual fringe phase is retained; this product does not apply fringe stopping or calibration.
 
 Estimated/refined period and estimated DM are printed to stdout.
+
+#### Period/DM sensitivity and time-block covariance
+
+`--period-grid` and `--dm-grid` take `MIN:MAX:COUNT`, with inclusive endpoints, uniform spacing, and at least two points per specified axis. An omitted axis uses the nominal parameter, with DM zero when no value was applied. The grid reselects the gate at each trial using the same valid amplitude times, and applies it to a shared set of raw spectra. The ordinary gating products use the nominal parameters. `--noise-block-seconds` also works independently of the grid and reuses the nominal gate over successive blocks of the original data.
+
+| Output suffix | Contents |
+| --- | --- |
+| `_gating_diagnostics.txt` | Run parameters, input resolution, common exposure, diagnostic results, and statistical assumptions |
+| `_gating_grid.csv` | Per-trial S/N, on-minus-off amplitude, exposures, and complex visibility difference |
+| `_gating_grid_covariance.csv` | Band covariance of period, DM, amplitude contrast, Re and Im, plus per-channel Re/Im covariance |
+| `_gating_grid_channels.csv` | Per-trial complex visibility differences and exposures by channel (`--full-output`) |
+| `_gating_noise_blocks.csv` | Nominal off-pulse and on-minus-off complex band means and exposures by time block |
+| `_gating_noise_covariance.csv` | Scatter in off-pulse and on-minus-off block means for the band and individual channels |
+
+The covariance CSVs record the upper triangle, means, and the number of usable trials or blocks. The diagonal gives sample variances, and entries with fewer than two samples are `NaN`. The grid uses equal weights and characterizes sensitivity over its chosen bounds. P/DM covariance includes the geometry of the grid. The time-block scatter describes repeatability at the specified block width and can include effects from noise, fringes, the instrument, and the sky. Attributing it to a particular error source requires independent observables or a calibration model.
 
 #### Noise evaluation before/after gating
 
@@ -592,6 +620,7 @@ In stdout and `*_summary.txt`, these appear as:
 #### Notes
 
 - `--period` is the apparent period in the observation time frame. Barycentric timing, spin-down, and binary motion are not modeled.
+- Over a span `T`, a small period error `ΔP` accumulates about `T × |ΔP| / P²` cycles of phase drift. If the period is rounded, run with the known `--dm` and omit `--period` to refine the apparent period. Use the period in `*_unknown_handoff.txt` for repeatable folding.
 - Channel delay correction cannot recover structure smeared within a channel or a sector integration; increasing `--bins` does not increase the input time resolution.
 - Explicit `--amp-threshold` values are respected; automatic threshold relaxation applies only when the option is omitted.
 - Recent versions intentionally reduce redundant CSV/PNG generation to shorten runtime and reduce disk usage.
@@ -613,17 +642,37 @@ frinZ の通常解析と派生解析は、基本stemの解析product名の後に
 
 ## YAMAGU34 spike correction diagnostics (`--spike34`)
 
-`--spike34 <YAMAGU34_AUTO.cor>`（旧名 `--spike34m` / `--spike34mcorr` も使用可能）は、YAMAGU34 自己相関に現れる周波数 spike を基準として、入力相互相関を次の順で補正します。まず全帯域 `--search` の delay/rate を適用し、全帯域 phase0 の直線 fit と raw residual を求め、その residual の spike 間線形成分から interval delay/rate を推定して補正します。揺らぎ成分は最終 residual として残します。指定した自己相関ファイルはヘッダー上 `ant1=YAMAGU34` かつ `ant2=YAMAGU34` であること、ファイル名内の `yyyydddhhmmss` が `--input` と一致すること、さらに `--input` の ant1 または ant2 に YAMAGU34 を含むことを要求します。
+`--spike34 <YAMAGU34_AUTO.cor>`（旧名 `--spike34m` / `--spike34mcorr` も使用可能）は、時間・周波数方向に相互相関をコヒーレント積分するための位相補正です。まず全帯域の delay/rate を適用します。次に、帯域に共通する残留位相の時間変化を記録時刻に対する最大4次の多項式で推定し、観測周波数に比例する位相回転を適用します。時間補正後の積分スペクトルからチャンネル位相を推定し、帯域の共通位相に揃えます。チャンネルごとの推定にはコヒーレント SNR が十分なデータを使い、弱いチャンネルの位相はスパイクで区切った同じ区間内から補間します。推定にはスパイクのチャンネルと指定した周波数 RFI マスクを除外します。通常解析では積分窓ごとに補正を推定し、推定に使えるチャンネルが少ない窓では全帯域補正まで適用します。
 
-出力は `--input` の親ディレクトリ直下 `frinZ/spike34/` に保存します。`*_spike34_spikes.tsv` には検出した spike の channel、周波数、自己相関強度、周辺平均との差、SNR を、`*_spike34_delay_rate.tsv` には列ヘッダー付きで低周波端・spike 間・高周波端の各サブバンドの12列を出します。さらに `*_spike34_spectrum_before_after.tsv` に周波数ごとの Raw / 全帯域 `--search` 補正 / spike34 補正の amplitude・phase と、fit/residual と共通の `fit_before_phase_deg`・`fit_after_phase_deg`、search delay/rate を保存します。`*_spike34_spectrum_before_after.png` の位相2系列は `fit_residual.png` の入力 phase0 とトレンド保持型 spike34 位相をそのまま描き、検出 spike 周波数を黒破線で示します。`*_spike34_fit_residual.tsv` と `*_spike34_fit_residual.png` は、全帯域補正後の入力 phase0、各 spike 区間の周波数方向線形 fit、`入力 - interval fit` の raw/final residual、rate residual を同じ spike 位置付きで記録・表示します。補正本体は全帯域補正後の各区間 residual fit（周波数方向の位相オフセットと傾き）と区間レートを、全時間・全周波数セルへ直接適用します。区間平均位相を元へ戻す処理は行わず、spike 境界の位相ジャンプを除去しながら全帯域の検索トレンドを保持します。fit から外れた揺らぎは置換せず、最終 residual として残します。比較用に、spike channel へ白線を重ねた `*_spike34_rawvis_amp.png` と `*_spike34_rawvis_phase.png`、全帯域のフリンジ解を基準に spike 間残差を補正した `*_spike34_rawvis_corrected_amp.png` と `*_spike34_rawvis_corrected_phase.png` も生成します。通常解析の出力名にも `_spike34` を付けます。
+自己相関ファイルはヘッダー上 `ant1=YAMAGU34` かつ `ant2=YAMAGU34` で、ファイル名内の `yyyydddhhmmss` が `--input` と一致する必要があります。`--input` の基線には YAMAGU34 が必要です。
 
-例:
+全ファイルの診断出力は `--input` の親ディレクトリ直下 `frinZ/spike34/` に保存します。
+
+- `*_spike34_time_phase.tsv` は全帯域 delay/rate 後と spike34 補正後に実測した共通位相の時系列、および適用した時間位相を記録します。
+- `*_spike34_spectrum_before_after.tsv` と `.png` は全帯域補正後と spike34 補正後の積分スペクトルを比較します。TSV には raw スペクトル、全帯域 delay/rate、適用したチャンネル位相も記録します。
+- `*_spike34_rawvis_phase.png` と `*_spike34_rawvis_corrected_phase.png` は時刻・周波数ごとの位相を表示します。
+- `*_spike34_spikes.tsv`、`*_spike34_delay_rate.tsv`、`*_spike34_fit_residual.tsv` と `.png`、`*_spike34_phase_offset.tsv` では、スパイクの検出結果と区間ごとの位相・delay/rate を診断できます。
+
+通常解析の出力名にも `_spike34` が付きます。フリンジの振幅と SNR を比較するには次のように実行します。
 
 ```bash
 frinZ --input YAMAGU34_HITACH32_yyyydddhhmmss.cor \
       --spike34 YAMAGU34_YAMAGU34_yyyydddhhmmss.cor \
-      --raw-visibility
+      --search peak --spectrum --output
 ```
+
+## フリンジサーチを使わない単一点源の測定
+
+`--measure-point L_MAS M_MAS` は、指定位置近傍の相対位置、相関振幅、時間ブロック別の統計誤差と共分散を JSON に出力します。測定対象は未分解の定常単一点源です。初期値の 0 0 は観測の位相中心を表します。
+
+```sh
+frinZ --input target.cor --imaging --measure-point 0 0
+frinZ --input target.cor --fringe-rate-mapping lag:10 --measure-point 0 0
+frinZ --input target.cor --in-beam --reference-cor reference.cor --measure-point 0 0
+frinZ --input target.cor --imaging direct size:64 --npz
+```
+
+同時観測の基準源を指定すると、強度比と基準源からの相対位置も求めます。最後の例は w 項を含む直接合成による dirty image の作成です。[測定式、誤差の解釈と再現試験](docs/point-measurements.md) を確認してください。
 
 ## Contamination handoff (`--contamination`)
 
@@ -792,7 +841,20 @@ This program is licensed under the MIT License.
 
 - [frinZ.py](https://github.com/M-AKIMOTOO/frinZ.py) - Original Python implementation
 
-### Contamination handoff NPZ
+### フリンジサーチを使わない単一点源の測定
+
+`--measure-point L_MAS M_MAS` は、指定位置近傍の相対位置、相関振幅、時間ブロック別の統計誤差と共分散を JSON に出力します。測定対象は未分解の定常単一点源です。初期値の 0 0 は観測の位相中心を表します。
+
+```sh
+frinZ --input target.cor --imaging --measure-point 0 0
+frinZ --input target.cor --fringe-rate-mapping lag:10 --measure-point 0 0
+frinZ --input target.cor --in-beam --reference-cor reference.cor --measure-point 0 0
+frinZ --input target.cor --imaging direct size:64 --npz
+```
+
+同時観測の基準源を指定すると、強度比と基準源からの相対位置も求めます。最後の例は w 項を含む直接合成による dirty image の作成です。[測定式、誤差の解釈と再現試験](docs/point-measurements.md) を確認してください。
+
+## Contamination handoff NPZ
 
 `--contamination` は可読な JSON/TXT sidecar を生成せず、圧縮された `*_contamination.npz` handoff のみを書き出します。NPZ はキー付き NumPy 配列で構成され、スキャンごとの数値を効率よく保存します。Python からは次のように読み出せます。
 

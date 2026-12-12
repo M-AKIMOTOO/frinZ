@@ -1,29 +1,28 @@
 #![allow(clippy::too_many_arguments)]
 
-use super::known_pulsar::{
-    self, apply_rfi_cut_to_sectors, build_frequency_axis_mhz, fold_profile,
-    load_sectors_with_limits, KnownArgs, SectorData,
-};
+use super::diagnostics::DiagnosticsArgs;
+use super::known_pulsar::{self, fold_profile, DetectedBand, KnownArgs, Observation, SectorData};
 use super::shared::{
-    compress_plot_png, dispersion_delays, finite_segments, interpolate_amplitude, output_stem,
-    phase_bin, prepare_output_directory, scaled_font_size, scaled_legend_font_size,
-    write_rfi_cut_report, RfiCutReport,
+    compress_plot_png, dispersion_delays, finite_segments, output_stem, phase_bin,
+    prepare_output_directory, scaled_font_size, scaled_legend_font_size, write_rfi_cut_report,
+    Progress, RfiCutReport,
 };
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use frinZ::fft::{process_fft, process_ifft};
-use frinZ::header::parse_header;
+use frinZ::plot_bitmap::PlotBitmap;
 use ndarray::{Array2, Axis};
 use num_complex::Complex;
 use plotters::prelude::*;
+use rayon::prelude::*;
 use rustfft::FftPlanner;
 use std::fs;
-use std::io::Cursor;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
 pub struct UnknownArgs {
     pub input: PathBuf,
+    pub dm: Option<f64>,
     pub bins: usize,
     pub skip: u32,
     pub length: u32,
@@ -32,7 +31,7 @@ pub struct UnknownArgs {
     pub full_output: bool,
 }
 
-pub fn run(args: UnknownArgs) -> Result<()> {
+pub fn run(args: UnknownArgs, diagnostics: DiagnosticsArgs) -> Result<()> {
     if args.bins < 3 {
         return Err(anyhow!("--bins must be at least 3"));
     }
@@ -42,6 +41,7 @@ pub fn run(args: UnknownArgs) -> Result<()> {
 
     let UnknownArgs {
         input,
+        dm,
         bins,
         skip,
         length,
@@ -49,6 +49,12 @@ pub fn run(args: UnknownArgs) -> Result<()> {
         amp_threshold: configured_amp_threshold,
         full_output,
     } = args;
+    if let Some(value) = dm {
+        ensure!(
+            value.is_finite() && value >= 0.0,
+            "--dm must be a finite non-negative value"
+        );
+    }
     if let Some(threshold) = configured_amp_threshold {
         if !threshold.is_finite() || threshold < 0.0 {
             return Err(anyhow!(
@@ -57,45 +63,63 @@ pub fn run(args: UnknownArgs) -> Result<()> {
         }
     }
 
-    let buffer = fs::read(&input)
-        .map_err(|e| anyhow!("failed to read input file {}: {e}", input.display()))?;
-    let mut cursor = Cursor::new(buffer.as_slice());
-
-    let header = parse_header(&mut cursor)?;
-    let mut sectors = load_sectors_with_limits(&mut cursor, &header, skip, length)?;
+    let observation = Observation::load(&input, skip, length)?;
+    let Observation {
+        header,
+        sectors,
+        frequencies: freq_axis_mhz,
+        rfi_report,
+    } = &observation;
     if sectors.len() < 16 {
         return Err(anyhow!(
             "at least 16 sectors are required to estimate pulsar parameters"
         ));
     }
 
-    let freq_axis_mhz = build_frequency_axis_mhz(&header);
-    if freq_axis_mhz.is_empty() {
-        return Err(anyhow!("frequency axis is empty"));
-    }
-    let rfi_report = apply_rfi_cut_to_sectors(&mut sectors);
-
+    eprintln!("[pulsar_gating] Preparing amplitudes for period search");
     let samples_per_sector = freq_axis_mhz.len();
-    let (channel_series, durations) = build_time_series(&sectors, samples_per_sector);
-    let (amplitude_series, amplitude_weights) =
-        build_band_amplitude_time_series(&sectors, samples_per_sector);
+    let band = DetectedBand::new(sectors, samples_per_sector);
+    let sample_dt = uniform_sample_interval(&band.channels[0])?;
+    let delays = dispersion_delays(freq_axis_mhz, freq_axis_mhz[0], dm.unwrap_or(0.0));
+    let mut amplitude_series = band.dedisperse(&delays);
+    for (_, amp) in &mut amplitude_series {
+        *amp /= samples_per_sector as f64;
+    }
+    // A fixed nonzero DM can leave missing samples at the observation edges.
+    let start = amplitude_series
+        .iter()
+        .position(|p| p.1.is_finite())
+        .context("no full-band amplitudes for period search")?;
+    let end = amplitude_series
+        .iter()
+        .rposition(|p| p.1.is_finite())
+        .unwrap()
+        + 1;
+    let amplitude_series = &amplitude_series[start..end];
+    let amplitude_weights = &band.weights[start..end];
     let output_dir = prepare_output_directory(&input)?;
     let stem = output_stem(&input);
     cleanup_legacy_unknown_gated_outputs(&output_dir, &stem);
     let rfi_path = output_dir.join(format!("{stem}_rfi_cut.csv"));
-    write_rfi_cut_report(&rfi_path, &freq_axis_mhz, &rfi_report)?;
+    write_rfi_cut_report(&rfi_path, freq_axis_mhz, rfi_report)?;
 
+    eprintln!("[pulsar_gating] Computing amplitude and fringe-rate spectra");
+    let amplitude_candidates = estimate_amplitude_period_candidates(amplitude_series)?;
+    let selected_period = amplitude_candidates.first().copied().ok_or_else(|| {
+        anyhow!(
+            "no significant periodic amplitude signal; specify --period for known-mode analysis"
+        )
+    })?;
     const RATE_PADDING: u32 = 1;
     let fringe = compute_rate_spectrum(
-        &sectors,
+        sectors,
         samples_per_sector,
         header.fft_point,
         header.sampling_speed,
         RATE_PADDING,
     )?;
-    let rate_spectrum_complex = fringe.rate_spectrum.clone();
-    let sample_dt = durations.iter().copied().sum::<f64>() / durations.len().max(1) as f64;
-    let dm_resolution_floor = estimate_dm_resolution_floor(sample_dt, &freq_axis_mhz);
+    let rate_spectrum_complex = &fringe.rate_spectrum;
+    let dm_resolution_floor = estimate_dm_resolution_floor(sample_dt, freq_axis_mhz);
     let (rate_axis_raw, rate_profile_raw) =
         extract_rate_profile_from_delay_rate(&fringe.delay_rate_spectrum, sample_dt)
             .unwrap_or_else(|| {
@@ -146,12 +170,6 @@ pub fn run(args: UnknownArgs) -> Result<()> {
         println!("Rate diff sigma [Hz]: n/a");
         println!("Estimated period from rate diff [s]: n/a");
     }
-    let amplitude_candidates = estimate_amplitude_period_candidates(&amplitude_series, &durations)?;
-    let selected_period = amplitude_candidates.first().copied().ok_or_else(|| {
-        anyhow!(
-            "no significant periodic amplitude signal; specify --period for known-mode analysis"
-        )
-    })?;
     println!(
         "Selected initial period [s] (source=amplitude FFT) : {:.9}",
         selected_period
@@ -161,8 +179,8 @@ pub fn run(args: UnknownArgs) -> Result<()> {
         candidates.push(est.period_s);
     }
     let refine_result = select_refined_period(
-        &amplitude_series,
-        &amplitude_weights,
+        amplitude_series,
+        amplitude_weights,
         &candidates,
         bins,
         on_duty,
@@ -194,15 +212,14 @@ pub fn run(args: UnknownArgs) -> Result<()> {
         );
     }
 
-    let dm_estimate = estimate_dispersion_measure(
-        &channel_series,
-        &durations,
-        &freq_axis_mhz,
-        refined_period,
-        bins,
-        on_duty,
-    )?;
-    if let Some(est) = &dm_estimate {
+    let dm_estimate = if dm.is_some() {
+        None
+    } else {
+        estimate_dispersion_measure(&band, freq_axis_mhz, refined_period, bins, on_duty)?
+    };
+    if let Some(value) = dm {
+        println!("Fixed DM [pc cm^-3]: {value:.6}");
+    } else if let Some(est) = &dm_estimate {
         if let Some(r2) = est.r2 {
             println!(
                 "Estimated DM [pc cm^-3]: {:.6} (scan S/N {:.3}, points {}, subbands {}, R^2 {:.3})",
@@ -248,7 +265,7 @@ pub fn run(args: UnknownArgs) -> Result<()> {
     if full_output && rate_fundamental.is_some() {
         let folded_plot = output_dir.join(format!("{stem}_rate_diff_folded_profile.png"));
         let folded_profile =
-            fold_profile(&amplitude_series, &amplitude_weights, refined_period, 128)?;
+            fold_profile(amplitude_series, amplitude_weights, refined_period, 128)?;
         plot_folded_profile_from_period(&folded_plot, &folded_profile, refined_period, None)?;
     }
 
@@ -275,7 +292,7 @@ pub fn run(args: UnknownArgs) -> Result<()> {
     let known_args = KnownArgs {
         input,
         period: refined_period,
-        dm: dm_estimate.as_ref().map(|est| est.dm_pc_cm3),
+        dm: dm.or_else(|| dm_estimate.as_ref().map(|est| est.dm_pc_cm3)),
         bins,
         skip,
         length,
@@ -292,7 +309,7 @@ pub fn run(args: UnknownArgs) -> Result<()> {
         &known_args,
         configured_amp_threshold,
         amp_threshold,
-        &rfi_report,
+        rfi_report,
         rate_fundamental.as_ref(),
         selected_period,
         refine_result.as_ref(),
@@ -441,7 +458,33 @@ pub fn run(args: UnknownArgs) -> Result<()> {
             .map(|v| format!(" --dm {:.12}", v))
             .unwrap_or_default()
     )?;
-    known_pulsar::run(known_args)
+    known_pulsar::run_loaded(&known_args, &observation, &band, &diagnostics)
+}
+
+pub(crate) fn estimate_dm_at_period(
+    cli: &KnownArgs,
+    observation: &Observation,
+    band: &DetectedBand,
+) -> Result<f64> {
+    let estimate = estimate_dispersion_measure(
+        band,
+        &observation.frequencies,
+        cli.period,
+        cli.bins,
+        cli.on_duty,
+    )?
+    .context("could not estimate DM at the specified period; specify --dm or omit --estimate-dm")?;
+    let directory = prepare_output_directory(&cli.input)?;
+    let stem = output_stem(&cli.input);
+    write_dm_fit_points_csv(
+        &directory.join(format!("{stem}_dm_fit_points.csv")),
+        &estimate,
+    )?;
+    println!(
+        "Estimated DM [pc cm^-3]: {:.6} (scan S/N {:.3})",
+        estimate.dm_pc_cm3, estimate.scan_snr
+    );
+    Ok(estimate.dm_pc_cm3)
 }
 
 fn shell_quote_arg(arg: &str) -> String {
@@ -698,38 +741,6 @@ fn estimate_dm_resolution_floor(sample_dt: f64, freq_axis_mhz: &[f64]) -> Option
     Some(sample_dt / (DISPERSION_CONSTANT_SEC * inv_freq2_span))
 }
 
-fn build_time_series(
-    sectors: &[SectorData],
-    samples_per_sector: usize,
-) -> (Vec<Vec<(f64, f64)>>, Vec<f64>) {
-    let mut channel_series = vec![Vec::with_capacity(sectors.len()); samples_per_sector];
-    let mut durations = Vec::with_capacity(sectors.len());
-    let mut cumulative_time = 0.0f64;
-
-    for sector in sectors {
-        let duration = sector.integ_time.max(1e-9);
-        let center = cumulative_time + duration / 2.0;
-        cumulative_time += duration;
-        durations.push(duration);
-
-        for (chan_idx, series) in channel_series
-            .iter_mut()
-            .enumerate()
-            .take(samples_per_sector)
-        {
-            let value = sector
-                .spectra
-                .get(chan_idx)
-                .copied()
-                .unwrap_or_else(|| Complex::new(0.0, 0.0));
-            let amp = value.norm() as f64;
-            series.push((center, amp));
-        }
-    }
-
-    (channel_series, durations)
-}
-
 fn cleanup_legacy_unknown_gated_outputs(output_dir: &Path, stem: &str) {
     let legacy_files = [
         format!("{stem}_rate_time_profile.png"),
@@ -760,33 +771,6 @@ fn cleanup_legacy_unknown_gated_outputs(output_dir: &Path, stem: &str) {
     let _ = fs::remove_dir_all(legacy_dir);
 }
 
-fn build_band_amplitude_time_series(
-    sectors: &[SectorData],
-    samples_per_sector: usize,
-) -> (Vec<(f64, f64)>, Vec<f64>) {
-    let mut series = Vec::with_capacity(sectors.len());
-    let mut weights = Vec::with_capacity(sectors.len());
-    let mut cumulative_time = 0.0f64;
-
-    for sector in sectors {
-        let duration = sector.integ_time.max(1e-9);
-        let center = cumulative_time + duration / 2.0;
-        cumulative_time += duration;
-
-        let amp = sector
-            .spectra
-            .iter()
-            .take(samples_per_sector)
-            .map(|value| value.norm() as f64)
-            .sum::<f64>()
-            / samples_per_sector as f64;
-        series.push((center, amp));
-        weights.push(duration);
-    }
-
-    (series, weights)
-}
-
 fn select_refined_period(
     series: &[(f64, f64)],
     weights: &[f64],
@@ -796,9 +780,11 @@ fn select_refined_period(
 ) -> Result<Option<PeriodRefineResult>> {
     let mut best = None;
     let mut best_evidence = 10.0;
-    let sample_dt = weights.first().copied().unwrap_or(0.0);
+    let sample_dt = uniform_sample_interval(series)?;
+    let progress = Progress::new("Period candidates", candidates.len() * 3);
     for initial in candidates.iter().flat_map(|p| [p * 0.5, *p, p * 2.0]) {
         if initial <= 2.0 * sample_dt {
+            progress.advance();
             continue;
         }
         if let Some(result) =
@@ -811,6 +797,7 @@ fn select_refined_period(
                 }
             }
         }
+        progress.advance();
     }
     Ok(best)
 }
@@ -980,25 +967,22 @@ fn scan_period_evidence_grid(
         return Ok(None);
     }
 
-    let step = (2.0 * half_span_s) / (steps.saturating_sub(1) as f64);
-    let mut best: Option<FoldPeriodScore> = None;
-    for i in 0..steps {
-        let trial = center_period_s - half_span_s + i as f64 * step;
-        if !trial.is_finite() || trial <= 0.0 {
-            continue;
-        }
-        if let Some(evidence) = score_period_evidence(series, weights, trial, bins) {
-            match best {
-                Some(current) if current.evidence >= evidence => {}
-                _ => {
-                    best = Some(FoldPeriodScore {
-                        period_s: trial,
-                        evidence,
-                    });
-                }
-            }
-        }
-    }
+    let step = (2.0 * half_span_s) / (steps - 1) as f64;
+    let best = (0..steps)
+        .into_par_iter()
+        .filter_map(|i| {
+            let trial = center_period_s - half_span_s + i as f64 * step;
+            let evidence = score_period_evidence(series, weights, trial, bins)?;
+            Some(FoldPeriodScore {
+                period_s: trial,
+                evidence,
+            })
+        })
+        .max_by(|a, b| {
+            a.evidence
+                .total_cmp(&b.evidence)
+                .then_with(|| b.period_s.total_cmp(&a.period_s))
+        });
     Ok(best)
 }
 
@@ -1428,13 +1412,14 @@ fn filter_periodic_points_by_diffs(
 }
 
 fn estimate_dispersion_measure(
-    channel_series: &[Vec<(f64, f64)>],
-    durations: &[f64],
+    band: &DetectedBand,
     freq_axis_mhz: &[f64],
     period: f64,
     bins: usize,
     on_duty: f64,
 ) -> Result<Option<DispersionEstimate>> {
+    let channel_series = &band.channels;
+    let durations = &band.weights;
     if channel_series.is_empty()
         || freq_axis_mhz.is_empty()
         || !period.is_finite()
@@ -1468,16 +1453,29 @@ fn estimate_dispersion_measure(
         return Ok(None);
     }
 
-    let sample_dt = durations.iter().copied().sum::<f64>() / durations.len().max(1) as f64;
+    let mut steps: Vec<_> = scan_series[0]
+        .windows(2)
+        .zip(&band.gaps_after)
+        .filter_map(|(pair, &gap)| (!gap).then_some(pair[1].0 - pair[0].0))
+        .collect();
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    steps.sort_unstable_by(f64::total_cmp);
+    let sample_dt = median_of_sorted(&steps);
     let dm_floor = estimate_dm_resolution_floor(sample_dt, &scan_freq_axis).unwrap_or(1.0);
     // Do not consume the entire observation while comparing high-DM trials.
     let observation_dm_limit = dm_floor * rows.saturating_sub(1) as f64 * 0.25;
     let dm_max = choose_dm_scan_max(dm_floor).min(observation_dm_limit);
     let dm_bins = (bins.saturating_mul(8)).clamp(256, 2048);
+    let scan_band = DetectedBand {
+        channels: scan_series,
+        weights: durations.clone(),
+        gaps_after: band.gaps_after.clone(),
+    };
 
     let coarse_points = scan_dm_snr_grid(
-        &scan_series,
-        durations,
+        &scan_band,
         &scan_freq_axis,
         period,
         dm_bins,
@@ -1485,6 +1483,7 @@ fn estimate_dispersion_measure(
         0.0,
         dm_max,
         121,
+        "Coarse DM trials",
     )?;
     let Some((coarse_best_dm, coarse_best_snr)) = best_dm_scan_point(&coarse_points) else {
         return Ok(None);
@@ -1495,8 +1494,7 @@ fn estimate_dispersion_measure(
     let fine_min = (coarse_best_dm - fine_half).max(0.0);
     let fine_max = (coarse_best_dm + fine_half).min(observation_dm_limit);
     let fine_points = scan_dm_snr_grid(
-        &scan_series,
-        durations,
+        &scan_band,
         &scan_freq_axis,
         period,
         dm_bins,
@@ -1504,6 +1502,7 @@ fn estimate_dispersion_measure(
         fine_min,
         fine_max,
         181,
+        "Fine DM trials",
     )?;
     let (best_dm, best_snr, scan_points) =
         if let Some((fine_best_dm, fine_best_snr)) = best_dm_scan_point(&fine_points) {
@@ -1732,8 +1731,7 @@ fn choose_dm_scan_max(dm_floor: f64) -> f64 {
 }
 
 fn scan_dm_snr_grid(
-    channel_series: &[Vec<(f64, f64)>],
-    durations: &[f64],
+    band: &DetectedBand,
     freq_axis_mhz: &[f64],
     period: f64,
     bins: usize,
@@ -1741,44 +1739,39 @@ fn scan_dm_snr_grid(
     dm_min: f64,
     dm_max: f64,
     steps: usize,
+    label: &str,
 ) -> Result<Vec<DmScanPoint>> {
     if steps < 2 || !dm_min.is_finite() || !dm_max.is_finite() || dm_max <= dm_min {
         return Ok(Vec::new());
     }
-    if channel_series.is_empty() || freq_axis_mhz.is_empty() || durations.is_empty() {
+    let step = (dm_max - dm_min) / (steps - 1) as f64;
+    let dm_at = |i| {
+        if i == steps - 1 {
+            dm_max
+        } else {
+            dm_min + i as f64 * step
+        }
+    };
+    let scan_weights = band.common_grid_weights(freq_axis_mhz, steps, dm_max, dm_at);
+    if !scan_weights.iter().any(|&w| w > 0.0) {
         return Ok(Vec::new());
     }
-    let first_time = channel_series[0]
-        .first()
-        .ok_or_else(|| anyhow!("empty DM time series"))?
-        .0;
-    let last_time = channel_series[0].last().unwrap().0;
-    let delays = compute_dispersion_delays_seconds(freq_axis_mhz, freq_axis_mhz[0], dm_max);
-    let lower = first_time + delays.iter().copied().fold(0.0, f64::max);
-    let upper = last_time + delays.iter().copied().fold(0.0, f64::min);
-    let scan_weights: Vec<_> = channel_series[0]
-        .iter()
-        .zip(durations)
-        .map(|(&(t, _), &w)| if t >= lower && t <= upper { w } else { 0.0 })
-        .collect();
-    let mut out = Vec::with_capacity(steps);
-    let step = (dm_max - dm_min) / (steps - 1) as f64;
-    for idx in 0..steps {
-        let dm = dm_min + idx as f64 * step;
-        let dedispersed =
-            build_dedispersed_scalar_series(channel_series, durations, freq_axis_mhz, dm);
-        let fold_snr = if let Some(series) = dedispersed {
+    let progress = Progress::new(label, steps);
+    (0..steps)
+        .into_par_iter()
+        .map(|i| {
+            let dm = dm_at(i);
+            let delays = dispersion_delays(freq_axis_mhz, freq_axis_mhz[0], dm);
+            let series = band.dedisperse(&delays);
             let folded = fold_profile(&series, &scan_weights, period, bins)?;
-            score_folded_profile_snr(&folded, on_duty).unwrap_or(f64::NAN)
-        } else {
-            f64::NAN
-        };
-        out.push(DmScanPoint {
-            dm_pc_cm3: dm,
-            fold_snr,
-        });
-    }
-    Ok(out)
+            let fold_snr = score_folded_profile_snr(&folded, on_duty).unwrap_or(f64::NAN);
+            progress.advance();
+            Ok(DmScanPoint {
+                dm_pc_cm3: dm,
+                fold_snr,
+            })
+        })
+        .collect()
 }
 
 fn best_dm_scan_point(points: &[DmScanPoint]) -> Option<(f64, f64)> {
@@ -1827,78 +1820,6 @@ fn refine_dm_peak_from_scan(points: &[DmScanPoint]) -> Option<f64> {
     Some((center.dm_pc_cm3 + delta.clamp(-1.0, 1.0) * h).max(0.0))
 }
 
-fn build_dedispersed_scalar_series(
-    channel_series: &[Vec<(f64, f64)>],
-    durations: &[f64],
-    freq_axis_mhz: &[f64],
-    dm_pc_cm3: f64,
-) -> Option<Vec<(f64, f64)>> {
-    if channel_series.is_empty() || freq_axis_mhz.is_empty() || durations.is_empty() {
-        return None;
-    }
-    let channels = channel_series.len().min(freq_axis_mhz.len());
-    let rows = channel_series
-        .iter()
-        .take(channels)
-        .map(|series| series.len())
-        .min()
-        .unwrap_or(0)
-        .min(durations.len());
-    if rows < 2 {
-        return None;
-    }
-    let centers: Vec<f64> = channel_series
-        .first()?
-        .iter()
-        .take(rows)
-        .map(|(time, _)| *time)
-        .collect();
-    if centers.len() < rows {
-        return None;
-    }
-    let reference_freq_mhz = freq_axis_mhz
-        .iter()
-        .copied()
-        .find(|freq| freq.is_finite() && *freq > 0.0)?;
-    let delays = compute_dispersion_delays_seconds(freq_axis_mhz, reference_freq_mhz, dm_pc_cm3);
-
-    let mut out = Vec::with_capacity(rows);
-    for &center in centers.iter().take(rows) {
-        let mut sum = 0.0f64;
-        let mut count = 0usize;
-        for chan_idx in 0..channels {
-            let target_time = center - delays[chan_idx];
-            if let Some(value) =
-                interpolate_series_value(&channel_series[chan_idx][..rows], target_time)
-            {
-                if value.is_finite() {
-                    sum += value;
-                    count += 1;
-                }
-            }
-        }
-        let amplitude = if count == channels {
-            sum / channels as f64
-        } else {
-            f64::NAN
-        };
-        out.push((center, amplitude));
-    }
-    Some(out)
-}
-
-fn compute_dispersion_delays_seconds(
-    freq_axis_mhz: &[f64],
-    ref_freq_mhz: f64,
-    dm_pc_cm3: f64,
-) -> Vec<f64> {
-    dispersion_delays(freq_axis_mhz, ref_freq_mhz, dm_pc_cm3)
-}
-
-fn interpolate_series_value(series: &[(f64, f64)], target: f64) -> Option<f64> {
-    interpolate_amplitude(series, target)
-}
-
 fn choose_subband_count(channels: usize) -> usize {
     (channels / 16).clamp(8, 32)
 }
@@ -1912,30 +1833,15 @@ fn build_subband_average_series(
     if start_ch >= end_ch || rows == 0 {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let mut sum = 0.0f64;
-        let mut count = 0usize;
-        let mut time = 0.0f64;
-        let mut time_set = false;
-        for ch in start_ch..end_ch {
-            let Some(&(t, amp)) = channel_series.get(ch).and_then(|v| v.get(row)) else {
-                continue;
-            };
-            if !time_set {
-                time = t;
-                time_set = true;
-            }
-            if amp.is_finite() {
-                sum += amp;
-                count += 1;
-            }
-        }
-        if time_set && count > 0 {
-            out.push((time, sum / count as f64));
-        }
-    }
-    out
+    let channels = &channel_series[start_ch..end_ch];
+    (0..rows)
+        .map(|row| {
+            let time = channels[0][row].0;
+            let sum: f64 = channels.iter().map(|values| values[row].1).sum();
+            // Keep row alignment and mark a partially observed subband as missing.
+            (time, sum / channels.len() as f64)
+        })
+        .collect()
 }
 
 fn mean_freq(freqs: &[f64]) -> f64 {
@@ -2133,24 +2039,26 @@ fn estimate_fundamental_from_rate_diffs(
     None
 }
 
+fn uniform_sample_interval(series: &[(f64, f64)]) -> Result<f64> {
+    ensure!(
+        series.len() >= 2,
+        "at least two sample times are needed for the cadence"
+    );
+    let dt = (series.last().unwrap().0 - series[0].0) / (series.len() - 1) as f64;
+    let tolerance = (dt * 1e-5).max(2e-9);
+    ensure!(dt.is_finite() && dt > 0.0 && !series.windows(2).any(|pair| {
+        (pair[1].0 - pair[0].0 - dt).abs() > tolerance
+    }), "unknown-period FFT requires uniform sector timestamps; specify --period for variable cadence");
+    Ok(dt)
+}
+
 /// Positive-frequency amplitude peaks supply seeds even when a fringe spectrum
-/// contains only two sidebands. The observed cadence must be uniform for an FFT.
-fn estimate_amplitude_period_candidates(
-    series: &[(f64, f64)],
-    durations: &[f64],
-) -> Result<Vec<f64>> {
-    if series.len() < 16 || durations.len() != series.len() {
+/// contains only two sidebands.
+fn estimate_amplitude_period_candidates(series: &[(f64, f64)]) -> Result<Vec<f64>> {
+    if series.len() < 16 {
         return Ok(Vec::new());
     }
-    let dt = durations[0];
-    if !dt.is_finite()
-        || dt <= 0.0
-        || durations
-            .iter()
-            .any(|d| !d.is_finite() || (*d - dt).abs() > dt * 1e-5)
-    {
-        return Err(anyhow!("unknown-mode FFT requires uniform sector durations; use known mode for variable cadence"));
-    }
+    let dt = uniform_sample_interval(series)?;
     if series.iter().any(|p| !p.1.is_finite()) {
         return Err(anyhow!("invalid amplitude samples for period FFT"));
     }
@@ -2209,11 +2117,7 @@ fn score_period_evidence(
     if span / period < 3.0 {
         return None;
     }
-    let dt = weights
-        .iter()
-        .copied()
-        .filter(|w| w.is_finite() && *w > 0.0)
-        .fold(f64::INFINITY, f64::min);
+    let dt = span / (series.len() - 1) as f64;
     let bins = requested_bins.min((period / dt).floor() as usize).max(3);
     let folded = fold_profile(series, weights, period, bins).ok()?;
     let mut total = 0.0;
@@ -2319,7 +2223,7 @@ fn plot_rate_profile(
     let x_range = (x_max - x_min).abs().max(1e-12);
     let y_range = (y_max - y_min).abs().max(1e-12);
 
-    let root = BitMapBackend::new(path, (850, 550)).into_drawing_area();
+    let root = PlotBitmap::new(path, (850, 550)).into_drawing_area();
     root.fill(&WHITE)?;
     let mut chart = ChartBuilder::on(&root)
         .margin(20)
@@ -2405,7 +2309,7 @@ fn plot_folded_profile_from_period(
     }
     let y_range = (y_max - y_min).abs().max(1e-12);
 
-    let root = BitMapBackend::new(path, (850, 550)).into_drawing_area();
+    let root = PlotBitmap::new(path, (850, 550)).into_drawing_area();
     root.fill(&WHITE)?;
     let mut chart = ChartBuilder::on(&root)
         .margin(20)
@@ -2464,9 +2368,9 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let mut unequal = weights.clone();
-        unequal[1] = 0.02;
-        assert!(estimate_amplitude_period_candidates(&series, &unequal).is_err());
+        let mut irregular = series.clone();
+        irregular[1].0 = 0.015;
+        assert!(estimate_amplitude_period_candidates(&irregular).is_err());
     }
 
     #[test]
@@ -2512,7 +2416,7 @@ mod tests {
     fn constant_signal_and_empty_bins_have_no_period_evidence_or_fold_snr() {
         let series: Vec<_> = (0..1024).map(|i| (i as f64 * 0.01, 1.0)).collect();
         let weights = vec![0.01; series.len()];
-        assert!(estimate_amplitude_period_candidates(&series, &weights)
+        assert!(estimate_amplitude_period_candidates(&series)
             .unwrap()
             .is_empty());
         assert!(score_period_evidence(&series, &weights, 0.5, 128).is_none());
@@ -2533,7 +2437,7 @@ mod tests {
             })
             .collect();
         let weights = vec![dt; series.len()];
-        let candidates = estimate_amplitude_period_candidates(&series, &weights).unwrap();
+        let candidates = estimate_amplitude_period_candidates(&series).unwrap();
         assert!(candidates.iter().any(|p| (*p - period).abs() < 0.02));
         let true_score = score_period_evidence(&series, &weights, period, 32).unwrap();
         assert!(true_score > score_period_evidence(&series, &weights, period / 2.0, 32).unwrap());
@@ -2547,18 +2451,6 @@ mod tests {
             candidates,
             refined.period_s
         );
-    }
-
-    #[test]
-    fn scalar_dedispersion_preserves_endpoints_and_marks_partial_band_missing() {
-        let series = vec![vec![(0.0, 1.0), (1.0, 1.0), (2.0, 1.0)]; 2];
-        let zero =
-            build_dedispersed_scalar_series(&series, &[1.0; 3], &[100.0, 200.0], 0.0).unwrap();
-        assert!(zero.iter().all(|p| p.1 == 1.0));
-        let shifted =
-            build_dedispersed_scalar_series(&series, &[1.0; 3], &[100.0, 200.0], 1.0).unwrap();
-        assert!(shifted[0].1.is_nan());
-        assert_eq!(shifted[1].1, 1.0);
     }
 
     #[test]

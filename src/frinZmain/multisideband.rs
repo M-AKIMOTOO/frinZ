@@ -105,8 +105,6 @@ pub fn run_multisideband_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
         None
     };
 
-    let mut all_c_spectra: Vec<Vec<C32>> = Vec::new();
-    let mut all_x_spectra: Vec<Vec<C32>> = Vec::new();
 
     let mut c_band_filtered_rfi_args: Vec<String> = Vec::new();
     let mut x_band_filtered_rfi_args_converted: Vec<String> = Vec::new();
@@ -520,7 +518,7 @@ pub fn run_multisideband_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
         base_filename_prefix, filename_suffix
     ));
 
-    let mut output_file = File::create(&output_filename)?;
+    let mut output_file = io::BufWriter::new(File::create(&output_filename)?);
 
     output_file.write_all(&output_header_bytes)?;
 
@@ -576,7 +574,6 @@ pub fn run_multisideband_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
             output_file.write_all(&val.re.to_le_bytes())?;
             output_file.write_all(&val.im.to_le_bytes())?;
         }
-        all_c_spectra.push(c_complex_vec_sector);
 
         let mut x_band_cursor_sector = Cursor::new(x_band_buffer.as_slice());
         let _x_sector_header =
@@ -623,9 +620,9 @@ pub fn run_multisideband_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
             output_file.write_all(&val.re.to_le_bytes())?;
             output_file.write_all(&val.im.to_le_bytes())?;
         }
-        all_x_spectra.push(x_complex_vec_sector);
     }
 
+    output_file.flush()?;
     writeln!(tee_writer, "Initial analysis complete for both bands.")?;
     writeln!(
         tee_writer,
@@ -643,14 +640,6 @@ pub fn run_multisideband_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
     let _x_band_freq_resolution_mhz =
         (x_band_header.sampling_speed as f64 / x_band_header.fft_point as f64) / 1e6;
     let x_band_offset_mhz = 1592.0;
-
-    let rate_values_f32 = rate_cal(
-        4.0 * c_band_header.number_of_sector as f32,
-        c_band_effective_integ_time,
-    );
-    let _rate_profile: Vec<(f64, f64)> = rate_values_f32.iter().map(|&r| (r as f64, 0.0)).collect();
-
-    let _max_padding_length = c_band_padding_length.max(x_band_padding_length);
 
     let mut c_band_amp_profile: Vec<(f64, f64)> = Vec::new();
     let mut c_band_phase_profile: Vec<(f64, f64)> = Vec::new();
@@ -697,6 +686,9 @@ pub fn run_multisideband_analysis(args: &Args) -> Result<(), Box<dyn Error>> {
         (x_band_header.sampling_speed as f64 / x_band_header.fft_point as f64) / 1e6;
     let x_band_offset_mhz = 1592.0;
 
+    if c_band_padding_length < 2 || x_band_padding_length < 2 {
+        return Err("Multi-sideband plots require at least two rate bins".into());
+    }
     let c_band_rate_values_f32 =
         rate_cal(c_band_padding_length as f32, c_band_effective_integ_time);
     let x_band_rate_values_f32 =

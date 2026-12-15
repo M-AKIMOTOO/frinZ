@@ -676,6 +676,30 @@ mod tests {
     }
 
     #[test]
+    fn narrow_peak_search_matches_full_fft_near_zero() {
+        let data = synthetic_data(60, 0.0, -0.03942, -0.0048, 0.4);
+        let mut options = LibraryOptions {
+            delay_window: Some([0.5, -0.5]),
+            rate_window: Some([-0.01, 0.01]),
+            iter: 4,
+            cpu: 2,
+            ..LibraryOptions::default()
+        };
+        let fast = delay_search(&data, &options).unwrap().analysis;
+        // A mask outside the window forces the regular coarse FFT.
+        options.delay_rate_mask = Some([1.0, 2.0, 0.1, 0.2]);
+        let full = delay_search(&data, &options).unwrap().analysis;
+        assert!((fast.residual_delay + 0.03942).abs() < 0.001);
+        assert!((fast.residual_rate + 0.0048).abs() < 1e-5);
+        assert_eq!(fast.residual_delay, full.residual_delay);
+        assert_eq!(fast.residual_rate, full.residual_rate);
+        assert_eq!(fast.delay_max_amp, full.delay_max_amp);
+        assert_eq!(fast.delay_phase, full.delay_phase);
+        assert_eq!(fast.delay_noise, full.delay_noise);
+        assert_eq!(fast.delay_snr, full.delay_snr);
+    }
+
+    #[test]
     fn sub_bin_windows_recover_a_fringe_with_bandpass_and_flagged_channels() {
         let mut data = synthetic_data(37, 0.0, 5.55, 0.10625, 0.4);
         let channels = data.header.fft_point as usize / 2;

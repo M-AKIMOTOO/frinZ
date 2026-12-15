@@ -6,7 +6,7 @@ use astro::coords;
 use chrono::{DateTime, TimeZone, Utc};
 use nav_types::{ECEF, WGS84};
 use ndarray::prelude::*;
-use num_complex::Complex;
+use num_complex::{Complex, Complex64};
 
 use crate::header::CorHeader;
 use crate::npy_output::{npz_sidecar_path, NamedNpz, NpyMeta};
@@ -88,22 +88,30 @@ pub fn in_delay_rate_mask(delay: f32, rate: f32, mask: Option<(f32, f32, f32, f3
     }
 }
 
-// Preserve the historical rounding of published measurements by default.
-#[cfg(feature = "precise-noise")]
-pub(crate) type NoiseSum = f64;
-#[cfg(not(feature = "precise-noise"))]
-pub(crate) type NoiseSum = f32;
+// Keep the FFT plane in f32, but avoid losing small terms on large planes.
+pub(crate) fn widen(value: C32) -> Complex64 {
+    Complex64::new(value.re.into(), value.im.into())
+}
+
+pub(crate) fn noise_mean(values: impl Iterator<Item = C32>, count: usize) -> Complex64 {
+    values.map(widen).sum::<Complex64>() / count.max(1) as f64
+}
+
+pub(crate) fn deviation(value: C32, mean: Complex64) -> f64 {
+    // Squared f32 components fit in f64, so no scaled hypot is needed per cell.
+    (widen(value) - mean).norm_sqr().sqrt()
+}
+
+pub(crate) fn mean_deviation(
+    values: impl Iterator<Item = C32>,
+    mean: Complex64,
+    count: usize,
+) -> f64 {
+    values.map(|v| deviation(v, mean)).sum::<f64>() / count.max(1) as f64
+}
 
 pub fn noise_level(array: ArrayView2<C32>, array_mean: C32) -> f32 {
-    let (rows, cols) = array.dim();
-    if rows == 0 || cols == 0 {
-        return 0.0;
-    }
-    let array_sum: NoiseSum = array
-        .iter()
-        .map(|x| (x - array_mean).norm() as NoiseSum)
-        .sum();
-    (array_sum / array.len() as NoiseSum) as f32
+    mean_deviation(array.iter().copied(), widen(array_mean), array.len()) as f32
 }
 
 pub fn radec2azalt(

@@ -732,6 +732,15 @@ mod deep {
         nearest
     }
 
+    // A single bin needs no power comparison. If the window falls between
+    // bins, refine_peak would replace the out-of-window seed by its midpoint.
+    fn unique_seed(axis: impl Iterator<Item = f32>, window: &[f32]) -> Option<f32> {
+        let (low, high) = window_bounds(window)?;
+        let mut bins = axis.filter(|x| (low..=high).contains(x));
+        let first = bins.next().unwrap_or_else(|| low.midpoint(high));
+        bins.next().is_none().then_some(first)
+    }
+
     fn build_rfi_mask(channel_count: usize, rfi_ranges: &[(usize, usize)]) -> Vec<bool> {
         let mut mask = vec![false; channel_count];
         for &(min, max) in rfi_ranges {
@@ -927,6 +936,23 @@ mod deep {
         }
 
         fn coarse_estimates(&self, algorithm: DeepSearchAlgorithm) -> (f32, f32) {
+            if self.current_length > 2
+                && !self.args.frequency
+                && !self.args.fringe_search()
+                && self.args.mask.is_empty()
+                && self.args.rfi_npz_mask.is_none()
+                && self.args.rrange.len() == 2
+            {
+                let half = self.effective_fft_point / 2;
+                if let Some(delay) =
+                    unique_seed((1 - half..=half).map(|i| i as f32), &self.args.drange)
+                {
+                    let rates = rate_cal(self.current_length as f32, self.effective_integ_time);
+                    if let Some(rate) = unique_seed(rates.into_iter(), &self.args.rrange) {
+                        return (delay, rate);
+                    }
+                }
+            }
             let (mut frequencies, padding_length) = self.fft_for_correction(0.0, 0.0);
             self.apply_bandpass(&mut frequencies);
             if !needs_frequency_domain_coarse_search(self.args)
@@ -1035,41 +1061,49 @@ mod deep {
             delays: &[f32],
             rates: &[f32],
             pool: &rayon::ThreadPool,
+            cached: &mut Option<(f32, Vec<Complex<f64>>)>,
         ) -> Option<(f32, f32)> {
             let delay_bounds = window_bounds(&self.args.drange);
             let rate_bounds = rate_search_bounds(self.effective_integ_time, &self.args.rrange);
             let channel_count = self.effective_fft_point as usize / 2;
-            pool.install(|| {
+            let (d, r, _, spectrum) = pool.install(|| {
                 rates
                     .par_iter()
                     .enumerate()
                     .filter(|(_, rate)| in_window(**rate, Some(rate_bounds)))
-                    .map_init(
-                        || vec![Complex::<f64>::default(); channel_count],
-                        |spectrum, (r, &rate)| {
-                            self.coherent_spectrum_at_rate(f64::from(rate), spectrum);
-                            delays
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, delay)| {
-                                    in_window(**delay, delay_bounds)
-                                        && !self.candidate_is_masked(**delay, rate)
-                                })
-                                .filter_map(|(d, &delay)| {
-                                    let power = self.spectrum_power(spectrum, f64::from(delay));
-                                    power.is_finite().then_some((d, r, power))
-                                })
-                                .max_by(|a, b| a.2.total_cmp(&b.2).then_with(|| b.0.cmp(&a.0)))
-                        },
-                    )
-                    .flatten_iter()
+                    .filter_map(|(r, &rate)| {
+                        let spectrum: Cow<'_, [Complex<f64>]> = match cached.as_ref() {
+                            Some((previous, values)) if *previous == rate => Cow::Borrowed(values),
+                            _ => {
+                                let mut values = vec![Complex::default(); channel_count];
+                                self.coherent_spectrum_at_rate(f64::from(rate), &mut values);
+                                Cow::Owned(values)
+                            }
+                        };
+                        delays
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, delay)| {
+                                in_window(**delay, delay_bounds)
+                                    && !self.candidate_is_masked(**delay, rate)
+                            })
+                            .filter_map(|(d, &delay)| {
+                                let power = self.spectrum_power(&spectrum, f64::from(delay));
+                                power.is_finite().then_some((d, r, power))
+                            })
+                            .max_by(|a, b| a.2.total_cmp(&b.2).then_with(|| b.0.cmp(&a.0)))
+                            .map(|(d, r, power)| (d, r, power, spectrum))
+                    })
                     .max_by(|a, b| {
                         a.2.total_cmp(&b.2)
                             .then_with(|| b.0.cmp(&a.0))
                             .then_with(|| a.1.cmp(&b.1))
                     })
-                    .map(|(d, r, _)| (delays[d], rates[r]))
-            })
+            })?;
+            if let Cow::Owned(values) = spectrum {
+                *cached = Some((rates[r], values));
+            }
+            Some((delays[d], rates[r]))
         }
 
         fn refine_peak(
@@ -1108,6 +1142,12 @@ mod deep {
                 params.delay_search_range,
             );
             let pool = search_pool(determine_effective_cpu_count(cpu_count))?;
+            // The winning rate is reused by the delay sweep and the next
+            // grid center. Keep just its spectrum, local to this one scan.
+            let mut cached = None;
+            let mut best_on_grid = |delays: &[f32], rates: &[f32]| {
+                self.best_on_grid(delays, rates, &pool, &mut cached)
+            };
             let rate_grid = |center, range, step| {
                 if self.physical_length <= 1 {
                     vec![0.0]
@@ -1129,12 +1169,11 @@ mod deep {
                     break;
                 }
                 let candidate = if iteration == 0 || algorithm == DeepSearchAlgorithm::FullGrid {
-                    self.best_on_grid(&delays, &rates, &pool)
+                    best_on_grid(&delays, &rates)
                 } else {
-                    let along_rate = self.best_on_grid(&[delay], &rates, &pool);
+                    let along_rate = best_on_grid(&[delay], &rates);
                     let best_rate = along_rate.map_or(rate, |(_, rate)| rate);
-                    self.best_on_grid(&delays, &[best_rate], &pool)
-                        .or(along_rate)
+                    best_on_grid(&delays, &[best_rate]).or(along_rate)
                 };
                 best = candidate.or(best);
             }
@@ -1143,7 +1182,7 @@ mod deep {
                 let (delay, rate) = best.unwrap_or(seed);
                 let delays = generate_search_points(delay, delay_step, delay_step);
                 let rates = rate_grid(rate, rate_step, rate_step);
-                best = self.best_on_grid(&delays, &rates, &pool).or(best);
+                best = best_on_grid(&delays, &rates).or(best);
             }
             best.ok_or_else(|| {
                 "no finite, unmasked fringe candidate in the requested search windows".into()

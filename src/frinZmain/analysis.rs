@@ -8,12 +8,20 @@ use crate::args::Args;
 use crate::fitting;
 use crate::header::CorHeader;
 use crate::utils::{
-    delay_rate_mask_bounds, in_delay_rate_mask, in_window, mjd_cal, noise_level,
-    positive_or_epsilon, radec2azalt, rate_cal, rate_delay_to_lm, safe_arg, uvw_cal, window_bounds,
-    NoiseSum,
+    delay_rate_mask_bounds, deviation, in_delay_rate_mask, in_window, mean_deviation, mjd_cal,
+    noise_mean, radec2azalt, rate_cal, rate_delay_to_lm, safe_arg, uvw_cal, window_bounds,
 };
 
 type C32 = Complex<f32>;
+
+fn noise_and_snr(amp: f32, noise: f64) -> (f32, f32) {
+    let noise = if noise.is_finite() && noise > 0.0 {
+        noise
+    } else {
+        f64::from(f32::EPSILON)
+    };
+    (noise as f32, (f64::from(amp) / noise) as f32)
+}
 
 fn norm_at(data: &Array2<C32>, row: usize, col: usize) -> f32 {
     data[[row, col]].norm()
@@ -233,11 +241,9 @@ pub fn analyze_results(
         args.frequency && args.drange.is_empty() && args.contamination.is_none();
     // --- Delay Analysis ---
     let delay_array_mean = if skip_delay_plane_analysis {
-        C32::new(0.0, 0.0)
+        Complex::default()
     } else {
-        delay_rate_array
-            .mean()
-            .unwrap_or_else(|| C32::new(0.0, 0.0))
+        noise_mean(delay_rate_array.iter().copied(), delay_rate_array.len())
     };
     let mut delay_noise_raw_from_peak_scan = None;
     let delay_rate_mask = if args.frequency {
@@ -274,13 +280,11 @@ pub fn analyze_results(
     } else if matches!(search_mode, Some("peak") | Some("deep") | Some("deep2")) {
         // Case 2: --search or --search_deep is specified, no window. Find the global maximum.
         let (mut max_power, mut max_r_idx, mut max_d_idx) = (0.0f32, 0, 0);
-        let mut noise_abs_dev_sum: NoiseSum = 0.0;
-        let mut noise_count = 0usize;
+        let mut noise_abs_dev_sum = 0.0;
         for r_idx in 0..delay_rate_array.shape()[0] {
             for d_idx in 0..delay_rate_array.shape()[1] {
                 let value = delay_rate_array[[r_idx, d_idx]];
-                noise_abs_dev_sum += (value - delay_array_mean).norm() as NoiseSum;
-                noise_count += 1;
+                noise_abs_dev_sum += deviation(value, delay_array_mean);
                 if in_delay_rate_mask(delay_range[d_idx], rate_range[r_idx], delay_rate_mask) {
                     continue;
                 }
@@ -292,9 +296,9 @@ pub fn analyze_results(
                 }
             }
         }
-        if noise_count > 0 {
+        if !delay_rate_array.is_empty() {
             delay_noise_raw_from_peak_scan =
-                Some((noise_abs_dev_sum / noise_count as NoiseSum) as f32);
+                Some(noise_abs_dev_sum / delay_rate_array.len() as f64);
         }
         (max_r_idx, max_d_idx)
     } else if delay_rate_mask.is_some() {
@@ -317,14 +321,6 @@ pub fn analyze_results(
     } else {
         // Case 1: No window and no --search. Use the center point (delay=0, rate=0).
         (padding_length_half, fft_point_half - 1)
-    };
-
-    let delay_noise = if skip_delay_plane_analysis {
-        f32::EPSILON
-    } else {
-        let delay_noise_raw = delay_noise_raw_from_peak_scan
-            .unwrap_or_else(|| noise_level(delay_rate_array.view(), delay_array_mean));
-        positive_or_epsilon(delay_noise_raw)
     };
 
     let delay_peak_complex = if skip_delay_plane_analysis {
@@ -402,10 +398,17 @@ pub fn analyze_results(
         }
     }
 
-    let delay_snr = if skip_delay_plane_analysis {
-        0.0
+    let (delay_noise, delay_snr) = if skip_delay_plane_analysis {
+        (f32::EPSILON, 0.0)
     } else {
-        delay_max_amp / delay_noise
+        let noise = delay_noise_raw_from_peak_scan.unwrap_or_else(|| {
+            mean_deviation(
+                delay_rate_array.iter().copied(),
+                delay_array_mean,
+                delay_rate_array.len(),
+            )
+        });
+        noise_and_snr(delay_max_amp, noise)
     };
     let visibility = if keep_delay_profiles {
         Array1::from_iter(
@@ -498,31 +501,22 @@ pub fn analyze_results(
         let noise_count =
             noise_rates.iter().filter(|&&included| included).count() * freq_rate_array.nrows();
         if noise_count > 0 {
-            let mut noise_sum = C32::new(0.0, 0.0);
-            for row in freq_rate_array.rows() {
-                for (&value, &included) in row.iter().zip(&noise_rates) {
-                    if included {
-                        noise_sum += value;
-                    }
-                }
-            }
-            let noise_mean = noise_sum / noise_count as f32;
-            let mut noise_abs_dev_sum: NoiseSum = 0.0;
-            for row in freq_rate_array.rows() {
-                for (&value, &included) in row.iter().zip(&noise_rates) {
-                    if included {
-                        noise_abs_dev_sum += (value - noise_mean).norm() as NoiseSum;
-                    }
-                }
-            }
-            (noise_abs_dev_sum / noise_count as NoiseSum) as f32
+            let samples = || {
+                freq_rate_array
+                    .outer_iter()
+                    .flat_map(|row| row.into_iter().zip(&noise_rates))
+                    .filter_map(|(&value, &included)| included.then_some(value))
+            };
+            let mean = noise_mean(samples(), noise_count);
+            mean_deviation(samples(), mean, noise_count)
         } else {
             // Fallback to old method if no noise region is found
             eprintln!("Warning: Could not find noise region for frequency SNR calculation. Falling back to old method.");
-            noise_level(freq_rate_array.view(), freq_rate_array.mean().unwrap())
+            let mean = noise_mean(freq_rate_array.iter().copied(), freq_rate_array.len());
+            mean_deviation(freq_rate_array.iter().copied(), mean, freq_rate_array.len())
         }
     } else {
-        f32::EPSILON
+        f64::from(f32::EPSILON)
     };
 
     if args.frequency && search_mode == Some("peak") {
@@ -567,8 +561,7 @@ pub fn analyze_results(
         }
     }
 
-    let freq_noise = positive_or_epsilon(freq_noise_raw);
-    let freq_snr = freq_max_amp / freq_noise;
+    let (freq_noise, freq_snr) = noise_and_snr(freq_max_amp, freq_noise_raw);
     let freq_rate = if keep_freq_profiles {
         Array1::from_iter(
             (0..freq_rate_array.shape()[1])
@@ -777,11 +770,30 @@ mod precision_tests {
     }
 
     #[test]
-    #[cfg(feature = "precise-noise")]
+    fn mean_and_snr_keep_precision_until_output() {
+        let a = C32::new(1.0, -1.0);
+        let tiny = a * 1e-8;
+        assert_eq!(
+            noise_mean([a, tiny, -a].into_iter(), 3),
+            crate::utils::widen(tiny) / 3.0
+        );
+
+        // Rounding the noise to f32 before division would give exactly 1.
+        let noise = 1.0 + 5e-8;
+        let (level, snr) = noise_and_snr(1.0, noise);
+        assert_eq!(level, 1.0);
+        assert_eq!(snr, (1.0 / noise) as f32);
+        assert!(snr < 1.0);
+    }
+
+    #[test]
     fn noise_retains_small_deviations_after_large_values() {
         let mut plane = Array2::from_elem((1, 4096), C32::new(1e-8, 0.0));
         plane[[0, 0]] = C32::new(1.0, 0.0);
         let expected = ((1.0 + 4095.0 * 1e-8) / 4096.0) as f32;
-        assert_eq!(noise_level(plane.view(), C32::default()), expected);
+        assert_eq!(
+            crate::utils::noise_level(plane.view(), C32::default()),
+            expected
+        );
     }
 }

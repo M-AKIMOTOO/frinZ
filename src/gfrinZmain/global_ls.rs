@@ -165,6 +165,7 @@ pub fn solve_antenna_tau_rate(
                 .iter()
                 .filter(|s| best_set.contains(&s.a) && best_set.contains(&s.b))
                 .collect();
+            visited = best_set;
             anchor_ant = *best.iter().next().unwrap_or(&ref_ant);
             ignored = solves.len().saturating_sub(filtered.len());
             eprintln!("#WARN: Reference {} not connected; re-anchoring to antenna {} in largest component (ignored {} baseline(s)).", ref_ant, anchor_ant, ignored);
@@ -321,19 +322,10 @@ pub fn solve_antenna_phase(num_ant: usize, ref_ant: usize, solves: &[BaselineSol
             m[(iq, ip)] += h.conj() * w;
         }
     }
-    // Power iteration to get principal eigenvector
-    let mut v = DVector::<Complex<f64>>::from_element(k, Complex::new(1.0, 0.0));
-    for _ in 0..50 {
-        v = &m * &v;
-        // normalize
-        let norm = v
-            .iter()
-            .map(|z| z.norm_sqr())
-            .sum::<f64>()
-            .sqrt()
-            .max(1e-12);
-        v.unscale_mut(norm);
-    }
+    // Bipartite graphs (including a single baseline) have eigenvalues
+    // ±λ of equal magnitude, so plain power iteration can oscillate forever.
+    let eig = m.symmetric_eigen();
+    let v = eig.eigenvectors.column(eig.eigenvalues.imax());
     // Extract phases, anchor to reference
     let mut out = vec![0.0f64; num_ant];
     let ref_phase = if let Some(&ir) = idx_of.get(&ref_ant) {

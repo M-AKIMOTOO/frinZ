@@ -5,19 +5,19 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 
+mod fringe;
+use fringe::Station;
 mod global_ls;
 use global_ls::{solve_antenna_phase, solve_antenna_tau_rate, BaselineSolve};
 mod example;
 
-// no local Complex alias needed
-
 // Reuse library modules from frinZmain
-use byteorder::{ByteOrder, LittleEndian};
+use byteorder::LittleEndian;
 use frinZ::analysis::analyze_results;
 use frinZ::args::Args as FrinZArgs;
 use frinZ::bandpass::{apply_bandpass_correction, read_bandpass_file};
 use frinZ::fft::{process_fft, process_ifft};
-use frinZ::read::read_visibility_data;
+use frinZ::read::{read_sector_metadata, read_visibility_data};
 use frinZ::rfi::parse_rfi_ranges;
 use memmap2::Mmap;
 use nalgebra::{DMatrix, DVector, SVD};
@@ -102,8 +102,7 @@ fn smooth_sg(series: &[f64], w: usize, p: usize) -> Vec<f64> {
                 .collect::<Vec<_>>(),
         );
         let atb_v = DVector::<f64>::from_row_slice(&atb);
-        let coeff = ata_m.lu().solve(&atb_v).unwrap_or(DVector::<f64>::zeros(m));
-        *output = coeff[0];
+        *output = ata_m.lu().solve(&atb_v).map_or(series[i], |coeff| coeff[0]);
     }
     out
 }
@@ -116,81 +115,184 @@ fn rate_to_ss(rate_hz: f64, obs_freq_hz: f64) -> f64 {
     }
 }
 
-fn write_json_pretty<W: Write + ?Sized, T: Serialize>(
-    out: &mut W,
-    value: &T,
-) -> anyhow::Result<()> {
-    let s = serde_json::to_string_pretty(value)?;
+fn write_json_line<W: Write + ?Sized, T: Serialize>(out: &mut W, value: &T) -> anyhow::Result<()> {
+    let s = serde_json::to_string(value)?;
     out.write_all(s.as_bytes())?;
     out.write_all(b"\n")?;
     Ok(())
 }
 
-// Compute baseline phase after derotating by estimated delay/rate over time-frequency grid
-// (moved below)
-
-// Compute baseline phase after derotating by estimated delay/rate over time-frequency grid
-fn derotated_mean_phase(
-    complex_vec: &[C32],
-    length_sectors: i32,
-    fft_point: i32,
-    sampling_speed: i32,
-    effective_integ_time: f32,
-    tau_s: f64,
-    rate_hz: f64,
-) -> f64 {
-    let len = length_sectors.max(0) as usize;
-    let fft_half = (fft_point.max(2) as usize) / 2;
-    if len == 0 || fft_half == 0 {
-        return 0.0;
+/// Validate the complete payload before indexing it. Times include the
+/// nanoseconds in the sector header, including windows after a scan gap.
+impl CorEntry {
+    fn open(spec: &str) -> anyhow::Result<Self> {
+        let mut fields = spec.splitn(3, ':');
+        let a: usize = fields.next().unwrap_or("").parse()?;
+        let b: usize = fields.next().unwrap_or("").parse()?;
+        let path = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("expected A:B:FILE.cor"))?;
+        anyhow::ensure!(
+            a != b,
+            "autocorrelation {a}:{b} cannot constrain station differences"
+        );
+        anyhow::ensure!(
+            a.max(b) <= u16::MAX as usize,
+            "antenna IDs must fit in baselines.bin (u16)"
+        );
+        let file = File::open(path)?;
+        let mmap = unsafe { Mmap::map(&file)? };
+        let mut cursor = std::io::Cursor::new(&mmap[..]);
+        let header = frinZ::header::parse_header(&mut cursor)?;
+        let count = header.number_of_sector as usize;
+        anyhow::ensure!(
+            count <= mmap.len().saturating_sub(256) / (128 + 4 * header.fft_point as usize),
+            "truncated visibility data in {path}"
+        );
+        let mut times = Vec::with_capacity(count);
+        for i in 0..header.number_of_sector {
+            let (t, _) = read_sector_metadata(&mut cursor, &header, i)?;
+            times.push(t.timestamp_nanos_opt().unwrap());
+        }
+        Ok(Self {
+            a,
+            b,
+            path: path.to_string(),
+            mmap,
+            header,
+            times,
+        })
     }
-    let df_hz = sampling_speed as f64 / fft_point as f64;
-    let mut acc = num_complex::Complex::<f64>::new(0.0, 0.0);
-    for r in 0..len {
-        let tsec = r as f64 * effective_integ_time as f64;
-        let rate_phase = -2.0 * std::f64::consts::PI * rate_hz * tsec;
-        let er = num_complex::Complex::<f64>::new(0.0, rate_phase).exp();
-        for k in 0..fft_half {
-            let f_hz = k as f64 * df_hz;
-            let delay_phase = -2.0 * std::f64::consts::PI * tau_s * f_hz;
-            let ed = num_complex::Complex::<f64>::new(0.0, delay_phase).exp();
-            let idx = r * fft_half + k;
-            let v = complex_vec[idx];
-            let v64 = num_complex::Complex::<f64>::new(v.re as f64, v.im as f64);
-            acc += v64 * er * ed;
+
+    fn key(&self) -> (usize, usize) {
+        (self.a.min(self.b), self.a.max(self.b))
+    }
+}
+
+// Resolve shared stations first, then infer the second endpoint on
+// baselines to leaf stations. A lone pair follows the supplied order.
+fn station_names(entries: &[CorEntry], by_header: bool) -> anyhow::Result<BTreeMap<usize, String>> {
+    let mut names = BTreeMap::new();
+    for e in entries {
+        let left = &e.header.station1_name;
+        let right = &e.header.station2_name;
+        let mut reversed = false;
+        if by_header && left != right {
+            for id in [e.a, e.b] {
+                if let Some(other) = entries
+                    .iter()
+                    .find(|f| f.key() != e.key() && (f.a == id || f.b == id))
+                {
+                    let matches = |s: &str| {
+                        other.header.station1_name == s || other.header.station2_name == s
+                    };
+                    anyhow::ensure!(matches(left) != matches(right),
+                        "cannot identify antenna {id} from {} and {} (check IDs or use --auto-flip off)", e.path, other.path);
+                    reversed = (id == e.a) != matches(left);
+                    break;
+                }
+            }
+        }
+        let (a, b) = if reversed { (e.b, e.a) } else { (e.a, e.b) };
+        for (id, name) in [(a, left), (b, right)] {
+            if let Some(old) = names.insert(id, name.clone()) {
+                anyhow::ensure!(
+                    !by_header || old == *name,
+                    "ambiguous header for antenna {id} ({old} / {name})"
+                );
+            }
+        }
+    }
+    Ok(names)
+}
+
+struct Corrections<'a> {
+    bp: Option<&'a [C32]>,
+    source: Option<&'a [C32]>,
+    prior: Station,
+    reverse: bool,
+    rfi: &'a [String],
+}
+
+fn prepare_visibilities(
+    vis: &mut [C32],
+    e: &CorEntry,
+    times: &[f64],
+    corrections: Corrections<'_>,
+) -> anyhow::Result<()> {
+    let Corrections {
+        bp,
+        source,
+        prior,
+        reverse,
+        rfi,
+    } = corrections;
+    let channels = e.header.fft_point as usize / 2;
+    let df = e.header.sampling_speed as f64 / e.header.fft_point as f64;
+    let flags = parse_rfi_ranges(rfi, (df / 1e6) as f32)?;
+    // Use the same gains as frinZ, before either FFT or the S3 evaluator.
+    let mut gains = ndarray::Array2::from_elem((channels, 1), C32::new(1.0, 0.0));
+    if let Some(bp) = bp {
+        anyhow::ensure!(
+            bp.len() == channels,
+            "bandpass length mismatch for {}",
+            e.path
+        );
+        apply_bandpass_correction(&mut gains, bp);
+    }
+    gains[[0, 0]] = C32::default();
+    for (lo, hi) in flags {
+        for k in lo..=hi.min(channels - 1) {
+            gains[[k, 0]] = C32::default();
+        }
+    }
+    let step = num_complex::Complex64::from_polar(1.0, -std::f64::consts::TAU * df * prior.tau_s);
+    for (r, row) in vis.chunks_exact_mut(channels).enumerate() {
+        let mut rot = num_complex::Complex64::from_polar(1.0, -prior.phase(times[r], 0.0));
+        for (k, z) in row.iter_mut().enumerate() {
+            *z *= gains[[k, 0]];
+            if reverse {
+                *z = z.conj();
+            }
+            if let Some(source) = source {
+                let model = source[r * channels + k];
+                let norm = model.norm();
+                if norm > 0.0 && norm.is_finite() {
+                    *z *= model.conj() / norm;
+                } else {
+                    *z = C32::default();
+                }
+            }
+            *z *= C32::new(rot.re as f32, rot.im as f32);
+            rot *= step;
+        }
+    }
+    Ok(())
+}
+
+fn mean_phase(vis: &[C32], channels: usize, df: f64, times: &[f64], bl: Station) -> f64 {
+    let mut acc = num_complex::Complex64::default();
+    let step = num_complex::Complex64::from_polar(1.0, -std::f64::consts::TAU * df * bl.tau_s);
+    for (&t, row) in times.iter().zip(vis.chunks_exact(channels)) {
+        let mut rot = num_complex::Complex64::from_polar(1.0, -bl.phase(t, 0.0));
+        for &z in row {
+            acc += num_complex::Complex64::new(z.re.into(), z.im.into()) * rot;
+            rot *= step;
         }
     }
     acc.arg()
 }
 
-// (unused helper reserved for future use)
-
 fn compute_uv_for_pair(
-    entries: &Vec<CorEntry>,
+    entries: &[CorEntry],
     ant_names: &BTreeMap<usize, String>,
     a: usize,
     b: usize,
     t: chrono::DateTime<chrono::Utc>,
 ) -> Option<(f64, f64)> {
-    // Build name->id map
-    let mut name_to_id: BTreeMap<String, usize> = BTreeMap::new();
-    for (id, name) in ant_names {
-        name_to_id.insert(name.clone(), *id);
-    }
-    // Find entry for this pair
-    let mut chosen: Option<&CorEntry> = None;
-    let mut flip = false;
-    for e in entries {
-        if (e.a == a && e.b == b) || (e.a == b && e.b == a) {
-            chosen = Some(e);
-            // If file is (b,a) but we want (a,b), flip baseline
-            if e.a == b && e.b == a {
-                flip = true;
-            }
-            break;
-        }
-    }
-    let e = chosen?;
+    let e = entries
+        .iter()
+        .find(|e| (e.a == a && e.b == b) || (e.a == b && e.b == a))?;
     let h = &e.header;
     let lam = C_LIGHT / h.observing_frequency;
     // GMST approximation
@@ -211,19 +313,7 @@ fn compute_uv_for_pair(
     let mut bx = h.station2_position[0] - h.station1_position[0];
     let mut by = h.station2_position[1] - h.station1_position[1];
     let mut bz = h.station2_position[2] - h.station1_position[2];
-    // If header station names map to ids not matching (a,b), flip
-    if let (Some(&id1), Some(&id2)) = (
-        name_to_id.get(&h.station1_name),
-        name_to_id.get(&h.station2_name),
-    ) {
-        if !(id1 == a && id2 == b) {
-            // We want (a->b); if file is (b->a) or other, flip sign
-            bx = -bx;
-            by = -by;
-            bz = -bz;
-        }
-    }
-    if flip {
+    if ant_names.get(&a) != Some(&h.station1_name) {
         bx = -bx;
         by = -by;
         bz = -bz;
@@ -237,33 +327,79 @@ fn compute_uv_for_pair(
 #[derive(Parser, Debug)]
 #[command(
     name = "gfrinZ",
-    version = "0.1.0",
+    version,
     author = "Masanori AKIMOTO  <masanori.akimoto.ac@gmail.com>",
-    about = "Global (antenna-based) fringe solver that aggregates baseline-based estimates",
+    about = "VLBI グローバル・フリンジフィッティング (Schwab & Cotton 1983)",
+    override_usage = "gfrinZ --cor A:B:FILE.cor ... [OPTIONS]\n       gfrinZ --input BASELINES.jsonl [OPTIONS]\n       gfrinZ --example",
+    before_long_help = "基準局に対する各局の位相・遅延・フリンジレートを求めます。\n--cor は直接経路と他局経由の位相を合成して2次元FFTで初期値を探索し、\n全基線の時刻・周波数ごとの位相を使って式(12)の S3 を修正Newton法で最小化します。\n--input は基線推定値を線形最小二乗で集約するモードです。",
     arg_required_else_help = true,
-    after_help = "Input: JSONL of baseline estimates with fields a,b,tau_s,rate_hz and optional sigma/w/snr/t_idx"
+    after_help = "詳細は --help、解析手順と応用例は --example を参照してください。",
+    after_long_help = r#"実行例
+  gfrinZ --cor 0:1:AB.cor 0:2:AC.cor 1:2:BC.cor --reference 0 --length 10 --pretty
+  gfrinZ --cor 0:1:AB.cor 1:2:BC.cor --length 30 --dump-baseline --output fit.jsonl
+  gfrinZ --cor 0:1:AB.cor --delay-window -64 64 --rate-window -0.1 0.1 --global-only
+  gfrinZ --input baselines.jsonl --reference 0 --pretty
+
+観測条件と符号
+  各窓で全基線のセクタ開始時刻と観測周波数原点を揃えてください。
+  チャンネル間隔は最小間隔の整数倍に対応します。チャンネル0と振幅0の点は除外します。
+  基準局まで有効な基線でつながり、複数の時刻と周波数で観測されている必要があります。
+  窓の先頭を t=0、チャンネル0を f=0 とし、A:B の局差を ψA − ψB とします。
+  ψ(t,f) = phase_rad + 2π (rate_hz × t + tau_s × f)
+
+--cor の出力
+  既定は1窓1行の JSONL。phase_rad [rad]、tau_s [s]、rate_hz [Hz] は局番号順です。
+  global_fit の initial_mean_s3 と mean_s3 は初期・最終の S3 を重みの合計で割った値です。
+  converged は数値計算の収束を示します。弱い信号では窓長や基準局を変えて安定性も確認してください。
+  バイナリは solutions.bin（遅延・レート）、phases.bin（位相）、baselines.bin（基線ピーク）です。
+
+--input の入力例（1行1基線）
+  {"a":0,"b":1,"tau_s":1.2e-8,"rate_hz":-0.015,"phase_deg":30,"snr":15,"t_idx":0}
+  必須項目は a, b, tau_s, rate_hz。重みは指定値、分散の逆数、SNR²、1の順に優先します。
+  局モデルや天体モデルを使う例は gfrinZ --example で確認できます。"#
 )]
 struct Cli {
-    /// Number of antennas（省略時は --cor のアンテナID集合から自動推定）
-    #[arg(long)]
+    /// 局数。省略時は最大局番号 + 1。局番号は0からの連番を推奨します。
+    #[arg(long, help_heading = "入力と基準局", display_order = 3)]
     antennas: Option<usize>,
 
-    /// Reference antenna index (fixed to 0 delay/rate)
-    #[arg(long, default_value_t = 0)]
+    /// 基準局の番号。位相・遅延・レートの原点になります。
+    #[arg(
+        long,
+        default_value_t = 0,
+        help_heading = "入力と基準局",
+        display_order = 4
+    )]
     reference: usize,
 
-    /// Input JSONL file with baseline estimates (aggregator mode)
-    #[arg(long)]
+    /// 基線解の JSONL を読み、同じ t_idx の行をまとめます。FFTと S3 の反復は行いません。
+    #[arg(long, conflicts_with_all = ["cor", "global_only", "source_model", "antenna_weight", "model"], help_heading = "入力と基準局", display_order = 2)]
     input: Option<PathBuf>,
 
-    /// Output file (JSONL). If omitted, writes to stdout
-    #[arg(long)]
+    /// 標準出力の代わりに結果を書き込むファイル。既存の内容は上書きします。
+    #[arg(long, help_heading = "出力と診断", display_order = 26)]
     output: Option<PathBuf>,
 
-    /// Per-baseline .cor inputs in the form a:b:/path/to/AB.cor (search+aggregate mode)
-    /// 例: --cor 0:1:AB.cor --cor 0:2:AC.cor --cor 1:2:BC.cor
-    #[arg(long, num_args = 1.., value_name = "A:B:CORPATH")]
+    /// 観測データを局番号A、局番号B、ファイル名の順に指定します。複数基線を列挙できます。
+    #[arg(long, num_args = 1.., value_name = "A:B:CORPATH", help_heading = "入力と基準局", display_order = 1)]
     cor: Vec<String>,
+
+    /// 基線ごとの複素天体モデル。観測と同じ時刻・周波数格子の .cor を指定します。省略した基線には位相中心の単位点源を使います。
+    #[arg(long, num_args = 1.., value_name = "A:B:MODEL.cor", help_heading = "モデル・補正・重み（--cor）", display_order = 15)]
+    source_model: Vec<String>,
+
+    /// 正の局重み（既定1）。各点の S3 の重みは両局の重みの積 × 天体モデル振幅の二乗です。例 0:1 1:0.8
+    #[arg(long, num_args = 1.., value_name = "ID:WEIGHT", help_heading = "モデル・補正・重み（--cor）", display_order = 17)]
+    antenna_weight: Vec<String>,
+
+    /// 窓ごとの修正Newton法の最大更新回数。未収束の場合も解を出力し、警告します。
+    #[arg(
+        long,
+        default_value_t = 30,
+        help_heading = "時間窓とグローバル探索（--cor）",
+        display_order = 14
+    )]
+    max_iter: usize,
 
     // 以下は .cor 入力時は不要。レガシー互換用に受けるが未指定でOK。
     #[arg(long, hide = true)]
@@ -275,168 +411,234 @@ struct Cli {
     #[arg(long, hide = true)]
     ts: Option<f32>,
 
-    /// Padding factor for rate FFT (as in frinZ --rate-padding)
-    #[arg(long, default_value_t = frinZ::args::DEFAULT_RATE_PADDING)]
+    /// 時間軸のゼロパディング倍率。1、2、4、8から選びます。大きくすると探索格子が細かくなります。
+    #[arg(long, default_value_t = frinZ::args::DEFAULT_RATE_PADDING, help_heading = "時間窓とグローバル探索（--cor）", display_order = 11)]
     rate_padding: u32,
 
-    /// Precise search around the peak (as in frinZ --search)
-    #[arg(long)]
+    /// FFTピーク探索を行います（既定で有効）。
+    #[arg(
+        long,
+        help_heading = "時間窓とグローバル探索（--cor）",
+        display_order = 9
+    )]
     search: bool,
 
-    /// フリンジ精密探索を明示的にオフにする（既定はON）
-    #[arg(long)]
+    /// 初期遅延とレートを0にして反復します。既知の局解を --model で与える場合に使えます。
+    #[arg(
+        long,
+        help_heading = "時間窓とグローバル探索（--cor）",
+        display_order = 10
+    )]
     no_search: bool,
 
-    /// Delay window [min max] in samples (as in frinZ --delay-window)
-    #[arg(long, num_args = 2)]
+    /// 基準局に対する初期遅延の探索範囲 [最大サンプリング速度でのサンプル数]。反復解は制限しません。
+    #[arg(long, num_args = 2, value_names = ["MIN","MAX"], allow_negative_numbers = true, help_heading = "時間窓とグローバル探索（--cor）", display_order = 12)]
     delay_window: Vec<f32>,
 
-    /// Rate window [min max] in Hz (as in frinZ --rate-window)
-    #[arg(long, num_args = 2)]
+    /// 基準局に対する初期レートの探索範囲 [Hz]。負の値も指定できます。反復解は制限しません。
+    #[arg(long, num_args = 2, value_names = ["MIN","MAX"], allow_negative_numbers = true, help_heading = "時間窓とグローバル探索（--cor）", display_order = 13)]
     rate_window: Vec<f32>,
 
-    /// 時系列: 積分長 [秒]（0=全体）。全基線で同一のeff.積分時間によりセクタ数へ変換
-    #[arg(long, default_value_t = 0)]
+    /// 窓長 [秒]。セクタ数に切り上げます。0 はスキップ後の全基線に共通する残り全体です。
+    #[arg(
+        long,
+        default_value_t = 0,
+        help_heading = "時間窓とグローバル探索（--cor）",
+        display_order = 6
+    )]
     length: i32,
 
-    /// 時系列: 先頭からのスキップ [秒]
-    #[arg(long, default_value_t = 0)]
+    /// 冒頭で読み飛ばす時間 [秒]。最も近いセクタ境界に丸めます。
+    #[arg(
+        long,
+        default_value_t = 0,
+        help_heading = "時間窓とグローバル探索（--cor）",
+        display_order = 7
+    )]
     skip: i32,
 
-    /// 時系列: ループ回数（0=自動）
-    #[arg(long, default_value_t = 0)]
+    /// 解析する窓数の上限。0 は最後まで完全に収まる全窓を使います。
+    #[arg(
+        long,
+        default_value_t = 0,
+        help_heading = "時間窓とグローバル探索（--cor）",
+        display_order = 8
+    )]
     r#loop: i32,
 
     // 完全同期前提: 整列オプションは廃止（常に同一セクタindexで読み、時刻不一致はエラー）
-    /// RFI 周波数帯域除外（MHz指定、複数可。例: --rfi 100,120 --rfi 400,500）
-    #[arg(long, num_args = 1.., value_name = "MIN,MAX")]
+    /// 除外するベースバンド周波数範囲 [整数MHz]。例 --rfi 100,120 400,500
+    #[arg(long, num_args = 1.., value_name = "MIN,MAX", help_heading = "モデル・補正・重み（--cor）", display_order = 18)]
     rfi: Vec<String>,
 
-    /// バンドパス補正ファイル（frinZ の --bptable で生成した .bin を指定）
-    #[arg(long)]
+    /// 全基線共通の複素バンドパス（.bin または .npz）。長さはFFT点数の半分です。
+    #[arg(long, help_heading = "モデル・補正・重み（--cor）", display_order = 19)]
     bandpass: Option<PathBuf>,
 
-    /// 基線ごとのバンドパス補正ファイル（"A-B:FILE" を複数指定可。A/B は局名またはID）。
-    /// 例: --bandpass-bl "YAMAGU32-HITACH32:bp_y32_h32.bin" --bandpass-bl "1-2:bp_y34_h32.bin"
-    #[arg(long, num_args = 1.., value_name = "PAIR:FILE")]
+    /// 共通指定より優先する基線別の補正。局番号または局名で指定します。例 --bandpass-bl 0-1:AB.bin
+    #[arg(long, num_args = 1.., value_name = "PAIR:FILE", help_heading = "モデル・補正・重み（--cor）", display_order = 20)]
     bandpass_bl: Vec<String>,
 
-    /// 各窓での基線ごとの中間結果（τ̂/ρ̂/SNR）をJSON出力に含める
-    #[arg(long)]
+    /// 平滑化前の JSONL または表に、比較用の独立基線ピークとSNRを追加します。
+    #[arg(long, help_heading = "出力と診断", display_order = 30)]
     dump_baseline: bool,
 
-    /// 重みに帯域係数 (BW/BW_ref)^2 を掛ける（BW_ref はエントリ中の最大帯域）
-    #[arg(long)]
+    /// 基線診断とロバスト処理で SNR² に帯域幅と最大帯域幅の比の二乗を掛けます。
+    #[arg(long, help_heading = "モデル・補正・重み（--cor）", display_order = 24)]
     bw_weight: bool,
 
-    /// 近似CRLBに基づく重み（w=1/σ^2）を用いる。
-    /// σ_tau ≈ 1/(2π SNR BW[Hz]), σ_rate ≈ 1/(2π SNR T[s]) を使用。
-    /// 注意: 係数は近似でありデータ条件により偏り得ます。
-    #[arg(long)]
+    /// 基線診断とロバスト処理で帯域幅・積分時間・SNRによる近似逆分散を使います。--bw-weight より優先します。
+    #[arg(long, help_heading = "モデル・補正・重み（--cor）", display_order = 25)]
     crlb_weight: bool,
 
-    /// ロバスト再重み付け（"huber" または "tukey"）
-    #[arg(long)]
+    /// 独立ピークと局差のずれが大きい基線の重みを下げます。省略時は再重み付けを行いません。
+    #[arg(long, value_parser = ["huber","tukey"], help_heading = "モデル・補正・重み（--cor）", display_order = 21)]
     robust: Option<String>,
 
-    /// ロバストの係数（Huberのk既定1.345、Tukeyのc既定4.685）
-    #[arg(long)]
+    /// ロバスト係数。既定は huber で1.345、tukey で4.685です。
+    #[arg(long, help_heading = "モデル・補正・重み（--cor）", display_order = 22)]
     robust_c: Option<f64>,
 
-    /// ロバスト反復回数（既定2）
-    #[arg(long, default_value_t = 2)]
+    /// 基線の再重み付け回数。S3 の反復回数は --max-iter で指定します。
+    #[arg(
+        long,
+        default_value_t = 2,
+        help_heading = "モデル・補正・重み（--cor）",
+        display_order = 23
+    )]
     robust_iters: usize,
 
-    /// 例と推奨組み合わせを表示して終了
-    #[arg(long)]
+    /// モデル指定、補正、出力の読み方を含む日本語の使用例を表示して終了します。
+    #[arg(long, help_heading = "出力と診断", display_order = 35)]
     example: bool,
 
-    /// JSON ではなくプレーンテキストで出力（1行/窓）
-    #[arg(long)]
+    /// 1窓1行の簡易テキストを出力します。
+    #[arg(long, help_heading = "出力と診断", display_order = 28)]
     plain: bool,
 
-    /// 読みやすい整形テキストで出力（複数行、表形式）。--plain より優先。
-    #[arg(long)]
+    /// 局解を表形式で表示します。--plain より優先します。
+    #[arg(long, help_heading = "出力と診断", display_order = 27)]
     pretty: bool,
 
-    /// 解析位相の選択: delay|frequency（既定: delay）。--cor の位相・クロージャーに影響。
-    #[arg(long, default_value = "delay")]
+    /// 基線 JSON の phase_deg_peak に使う位相。delay または frequency。局の位相解には影響しません。
+    #[arg(
+        long,
+        default_value = "delay",
+        help_heading = "出力と診断",
+        display_order = 31
+    )]
     phase_kind: String,
 
-    /// 単純なグローバル・フリンジ・フィットのみを実行（追加機能・出力を抑制）
-    #[arg(long)]
+    /// 最初の1窓の基線ピークと局解を表で表示します。平滑化とバイナリ保存は行いません。
+    #[arg(long, help_heading = "出力と診断", display_order = 29)]
     global_only: bool,
 
-    /// 符号自動整合: off|header|triangle（既定: header）
-    /// header: 各 .cor の station1/2 名称とアンテナID対応から A:B が逆なら反転
-    /// triangle: 3アンテナ時に 0->1->2->0 の向きへ整合（N>3は未適用）
-    #[arg(long, default_value = "header")]
+    /// header は複数基線の局名から逆順を検出し、複素共役を取ります。off と互換用の triangle は指定順を使います。単一基線はファイルの局順で指定してください。
+    #[arg(long, default_value = "header", value_parser = ["header","off","triangle"], help_heading = "入力と基準局", display_order = 5)]
     auto_flip: String,
 
-    /// バイナリ出力先ディレクトリ（省略時は入力ファイルの場所に gfrinZ/ を作成）
-    #[arg(long)]
+    /// バイナリ保存先。既定は最初の .cor と同じディレクトリ内の gfrinZ/ です。
+    #[arg(long, help_heading = "出力と診断", display_order = 33)]
     out_dir: Option<PathBuf>,
 
-    /// 標準出力に結果を出さない（バイナリ出力のみ）
-    #[arg(long)]
+    /// --cor の標準出力を抑制します。--output で指定したファイルには書き込みます。
+    #[arg(long, help_heading = "出力と診断", display_order = 34)]
     no_stdout: bool,
 
-    /// モデル除算（FRNMOD 相当）に用いるアンテナ解（JSONL: t_idx, tau_s[], rate_hz[]）。--cor専用
-    #[arg(long)]
+    /// 局の既知解を事前に除き、推定後に加算します。JSONL に tau_s[]、rate_hz[]、任意で phase_rad[] と t_idx を指定します。
+    #[arg(long, help_heading = "モデル・補正・重み（--cor）", display_order = 16)]
     model: Option<PathBuf>,
 
-    /// クロージャーフェーズのワースト上位を表示（0=非表示）。--pretty のとき適用。
-    #[arg(long, default_value_t = 0)]
+    /// クロージャー位相の絶対値が大きい三角形の表示件数。0 は一覧を省略します。
+    #[arg(
+        long,
+        default_value_t = 0,
+        help_heading = "出力と診断",
+        display_order = 32
+    )]
     closure_top: usize,
 
-    /// 時間方向スムージング: none|ma|sgolay（--cor モードのみ有効）
-    #[arg(long, default_value = "none")]
+    /// 窓ごとの遅延とレートを平滑化します。none は無効、ma は移動平均、sgolay は局所多項式です。
+    #[arg(
+        long,
+        default_value = "none",
+        help_heading = "平滑化と構造診断",
+        display_order = 36
+    )]
     smooth: String,
 
-    /// スムージング窓長（奇数推奨）
-    #[arg(long, default_value_t = 5)]
+    /// 平滑化に使う窓の個数。奇数を推奨します。
+    #[arg(
+        long,
+        default_value_t = 5,
+        help_heading = "平滑化と構造診断",
+        display_order = 37
+    )]
     smooth_len: usize,
 
-    /// Savitzky-Golay の多項式次数
-    #[arg(long, default_value_t = 2)]
+    /// Savitzky–Golay 平滑化の多項式次数。
+    #[arg(
+        long,
+        default_value_t = 2,
+        help_heading = "平滑化と構造診断",
+        display_order = 38
+    )]
     smooth_poly: usize,
 
-    /// バイナリ solutions.bin の出力種別: raw|smooth|both
-    #[arg(long, default_value = "raw")]
+    /// --cor の平滑化時に smooth または both で solutions_smooth.bin を追加保存します。元の解は常に保存します。
+    #[arg(
+        long,
+        default_value = "raw",
+        help_heading = "平滑化と構造診断",
+        display_order = 39
+    )]
     smooth_output: String,
 
-    /// 構造フィット: none|double|jet|corejet（まずは double を有効化）
-    #[arg(long, default_value = "none")]
+    /// 3局の --pretty で double を指定すると、クロージャー位相から二点源構造を推定します。
+    #[arg(
+        long,
+        default_value = "none",
+        help_heading = "平滑化と構造診断",
+        display_order = 40
+    )]
     fit_model: String,
 
-    /// フィット探索範囲（mas, ±範囲）
-    #[arg(long, default_value_t = 50.0)]
+    /// 二点源モデルの各軸の探索半幅 [mas]。
+    #[arg(
+        long,
+        default_value_t = 50.0,
+        help_heading = "平滑化と構造診断",
+        display_order = 41
+    )]
     fit_range_mas: f64,
 
-    /// 粗探索グリッド分割数（各軸）
-    #[arg(long, default_value_t = 9)]
+    /// 二点源モデルの各軸の探索点数（最小3）。
+    #[arg(
+        long,
+        default_value_t = 9,
+        help_heading = "平滑化と構造診断",
+        display_order = 42
+    )]
     fit_grid: usize,
 
     /// jet モデルの点数（将来用）
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 3, hide = true)]
     fit_jet_k: usize,
 
     /// 冗長基線判定: 相対差のしきい値（|Δ(u,v)|/max(|(u,v)|) < redundant_rel）
-    #[arg(long, default_value_t = 0.02)]
+    #[arg(long, default_value_t = 0.02, hide = true)]
     redundant_rel: f64,
 
     /// 冗長基線判定: 方向一致閾値（cosθ > redundant_cos）
-    #[arg(long, default_value_t = 0.999)]
+    #[arg(long, default_value_t = 0.999, hide = true)]
     redundant_cos: f64,
 
-    /// 固定冗長ペア指定（ステーション名ペアを":"で区切り、各ペアは"A-B:C-D" 形式）。複数指定可。
-    /// 例: --redundant-fixed "YAMAGU32-HITACH32:YAMAGU34-HITACH32" --redundant-fixed "YAMAGU32-TAKAHA32:YAMAGU34-TAKAHA32"
-    #[arg(long, num_args = 0.., value_name = "A-B:C-D")]
+    /// 冗長基線の組を局名で指定します。例 YAMAGU32-HITACH32:YAMAGU34-HITACH32
+    #[arg(long, num_args = 0.., value_name = "A-B:C-D", help_heading = "平滑化と構造診断", display_order = 43)]
     redundant_fixed: Vec<String>,
 
-    /// FFT点数の異なる .cor を最小FFTに周波数リビン（平均化）して揃える（既定: 有効）
-    /// 例: 8192 と 1024 が混在する場合、8192 側の周波数を8chずつ複素平均して 1024 相当に落とす
-    #[arg(long, default_value_t = true)]
+    // Kept for old invocations. The fit always uses the native channel grids.
+    #[arg(long, hide = true)]
     rebin_to_min_fft: bool,
 }
 
@@ -525,6 +727,13 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
             };
+            anyhow::ensure!(
+                rec.a != rec.b
+                    && rec.a.max(rec.b) <= u16::MAX as usize
+                    && cli.antennas.is_none_or(|n| rec.a.max(rec.b) < n),
+                "invalid antenna IDs at line {}",
+                lineno + 1
+            );
             let w_tau = weight_from(rec.w_tau, rec.sigma_tau_s, rec.snr);
             let w_rate = weight_from(rec.w_rate, rec.sigma_rate_hz, rec.snr);
             let phase_opt = phase_from(rec.phase_rad, rec.phase_deg);
@@ -557,6 +766,7 @@ fn main() -> anyhow::Result<()> {
 
         // Decide global antenna count for consistent smoothing across windows
         let num_ant_global = if let Some(n) = cli.antennas {
+            anyhow::ensure!(n <= u16::MAX as usize + 1, "invalid antenna count");
             n
         } else {
             let mut mx = 0usize;
@@ -570,6 +780,10 @@ fn main() -> anyhow::Result<()> {
             }
             mx + 1
         };
+        anyhow::ensure!(
+            cli.reference < num_ant_global,
+            "reference outside antenna array"
+        );
         // Handle default_group (no t_idx)
         if !default_group.is_empty() {
             let sol = solve_antenna_tau_rate(num_ant_global, cli.reference, &default_group);
@@ -618,7 +832,7 @@ fn main() -> anyhow::Result<()> {
                 writeln!(out, "tau_s=[{}] rate_hz=[{}]", tau_str, rate_str)?;
             } else {
                 if !cli.pretty {
-                    write_json_pretty(
+                    write_json_line(
                         &mut *out,
                         &serde_json::json!({
                             "tau_s": sol.tau_s,
@@ -687,7 +901,7 @@ fn main() -> anyhow::Result<()> {
                     )?;
                 } else {
                     if !cli.pretty {
-                        write_json_pretty(
+                        write_json_line(
                             &mut *out,
                             &serde_json::json!({
                                 "t_idx": t,
@@ -776,7 +990,7 @@ fn main() -> anyhow::Result<()> {
                     t, tau_str, rate_str
                 )?;
             } else {
-                write_json_pretty(
+                write_json_line(
                     &mut *out,
                     &serde_json::json!({
                         "t_idx": t,
@@ -790,227 +1004,83 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Mode 2: Baseline search + aggregate (--cor A:B:AB.cor ...)
+    // Mode 2: Global FFT + phase-only visibility fit (--cor A:B:AB.cor ...)
     if cli.cor.is_empty() {
         anyhow::bail!("--input か --cor A:B:/path/to/AB.cor のどちらかを指定してください");
     }
 
-    // build frinZ Args to pass options to analyze_results
-    let mut argv = vec![
-        "gfrinZ".to_string(),
-        format!("--rate-padding={}", cli.rate_padding),
-    ];
-    if search_enabled {
-        argv.push("--search".to_string());
-    }
-    if cli.delay_window.len() == 2 {
-        argv.push("--delay-window".to_string());
-        argv.push(cli.delay_window[0].to_string());
-        argv.push(cli.delay_window[1].to_string());
-    }
-    if cli.rate_window.len() == 2 {
-        argv.push("--rate-window".to_string());
-        argv.push(cli.rate_window[0].to_string());
-        argv.push(cli.rate_window[1].to_string());
-    }
-    let args = FrinZArgs::parse_from(argv);
-
-    let mut _solves: Vec<BaselineSolve> = Vec::new();
-
-    // 1本目のヘッダを基準に整合性チェック
-    let mut canonical: Option<(i32, i32, i32, f32)> = None; // (fft, fs, pp, ts)
-    let mut obs_freq_hz: Option<f64> = None;
-
-    // moved struct CorEntry to module scope
-
-    fn read_sector_times(h: &frinZ::header::CorHeader, mmap: &Mmap) -> Vec<i64> {
-        // Mirror read.rs: FILE_HEADER_SIZE=256, SECTOR_HEADER_SIZE=128
-        let file_header_size: u64 = 256;
-        let _sector_header_size: u64 = 128;
-        let sector_size: u64 = ((8 + h.fft_point / 4) * 16) as u64;
-        let mut out = Vec::with_capacity(h.number_of_sector as usize);
-        for i in 0..(h.number_of_sector as usize) {
-            let pos = file_header_size + (i as u64) * sector_size;
-            // first 4 bytes are correlation_time_sec (i32 LE)
-            let mut buf = [0u8; 4];
-            buf.copy_from_slice(&mmap[(pos as usize)..(pos as usize + 4)]);
-            let sec = LittleEndian::read_i32(&buf) as i64;
-            out.push(sec);
-        }
-        out
-    }
-    let mut entries: Vec<CorEntry> = Vec::new();
-    let mut ants_set: BTreeSet<usize> = BTreeSet::new();
-    let mut ant_names: BTreeMap<usize, String> = BTreeMap::new();
-
-    for bls in &cli.cor {
-        // parse A:B:/path
-        let mut parts = bls.splitn(3, ':');
-        let a: usize = parts
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("invalid --bl format"))?
-            .parse()?;
-        let b: usize = parts
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("invalid --bl format"))?
-            .parse()?;
-        let path = parts
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("invalid --bl format"))?;
-        // map .cor and parse header
-        let file = File::open(path)?;
-        let mmap = unsafe { Mmap::map(&file)? };
-        let mut cursor = std::io::Cursor::new(&mmap[..]);
-        let header = frinZ::header::parse_header(&mut cursor)?;
-
-        // consistency check and remember canonical
-        // read one sector to get effective_integ_time
-        cursor.set_position(0);
-        let (_tmp, _t0, eff_ts) = read_visibility_data(&mut cursor, &header, 1, 0, 0, false, &[])?;
-        if let Some((fft, fs, pp, ts)) = canonical {
-            let mut warn = Vec::new();
-            if fft != header.fft_point {
-                warn.push(format!("fft_point {}!={}", header.fft_point, fft));
-            }
-            if fs != header.sampling_speed {
-                warn.push(format!("fs {}!={}", header.sampling_speed, fs));
-            }
-            if pp != header.number_of_sector {
-                warn.push(format!("pp {}!={}", header.number_of_sector, pp));
-            }
-            if (ts - eff_ts).abs() > 1e-6 {
-                warn.push(format!("ts {:.6}!={:.6}", eff_ts, ts));
-            }
-            if !warn.is_empty() {
-                eprintln!(
-                    "#WARN: ヘッダ差異を検出: {} [{}] — 整列/時間窓で吸収を試みます",
-                    path,
-                    warn.join(", ")
-                );
-            }
+    anyhow::ensure!(
+        matches!(cli.rate_padding, 1 | 2 | 4 | 8),
+        "--rate-padding must be 1, 2, 4 or 8"
+    );
+    anyhow::ensure!(
+        cli.max_iter > 0 && cli.length >= 0 && cli.skip >= 0,
+        "invalid iteration or time range"
+    );
+    anyhow::ensure!(
+        cli.delay_window
+            .iter()
+            .chain(&cli.rate_window)
+            .all(|x| x.is_finite()),
+        "non-finite search limits"
+    );
+    anyhow::ensure!(
+        cli.rfi.iter().all(|s| s.contains(',')),
+        "--rfi expects MIN,MAX in MHz"
+    );
+    let args = FrinZArgs {
+        rate_padding: cli.rate_padding,
+        search: if search_enabled {
+            vec!["peak".to_owned()]
         } else {
-            canonical = Some((
-                header.fft_point,
-                header.sampling_speed,
-                header.number_of_sector,
-                eff_ts,
-            ));
-        }
-
-        if let Some(prev) = obs_freq_hz {
-            let rel = (header.observing_frequency - prev).abs() / prev.max(1.0);
-            if rel > 1e-6 {
-                eprintln!(
-                    "#WARN: observing_frequency mismatch: {} Hz (expected {})",
-                    header.observing_frequency, prev
-                );
-            }
-        } else {
-            obs_freq_hz = Some(header.observing_frequency);
-        }
-
-        let times = read_sector_times(&header, &mmap);
-        ants_set.insert(a);
-        ants_set.insert(b);
-        // antenna names mapping
-        if let std::collections::btree_map::Entry::Vacant(e) = ant_names.entry(a) {
-            e.insert(header.station1_name.clone());
-        } else if ant_names.get(&a).unwrap() != &header.station1_name {
-            eprintln!(
-                "#WARN: antenna {} name mismatch: '{}' vs '{}'",
-                a,
-                ant_names.get(&a).unwrap(),
-                header.station1_name
-            );
-        }
-        if let std::collections::btree_map::Entry::Vacant(e) = ant_names.entry(b) {
-            e.insert(header.station2_name.clone());
-        } else if ant_names.get(&b).unwrap() != &header.station2_name {
-            eprintln!(
-                "#WARN: antenna {} name mismatch: '{}' vs '{}'",
-                b,
-                ant_names.get(&b).unwrap(),
-                header.station2_name
-            );
-        }
-        entries.push(CorEntry {
-            a,
-            b,
-            path: path.to_string(),
-            mmap,
-            header,
-            times,
-        });
-    }
-
-    // 3局入力時に三角形が成立しているか簡易チェック（欠損基線を警告）
-    if ants_set.len() == 3 {
-        let mut ants: Vec<usize> = ants_set.iter().copied().collect();
-        ants.sort_unstable();
-        let mut pair_set: BTreeSet<(usize, usize)> = BTreeSet::new();
-        for e in &entries {
-            let (p, q) = if e.a <= e.b { (e.a, e.b) } else { (e.b, e.a) };
-            pair_set.insert((p, q));
-        }
-        let combos = vec![(ants[0], ants[1]), (ants[0], ants[2]), (ants[1], ants[2])];
-        let mut missing: Vec<String> = Vec::new();
-        for (p, q) in combos {
-            if !pair_set.contains(&(p, q)) {
-                missing.push(format!("{}-{}", p, q));
-            }
-        }
-        if !missing.is_empty() || pair_set.len() != 3 {
-            anyhow::bail!(
-                "--cor で三角形が未成立です。欠損基線: {}",
-                if missing.is_empty() {
-                    "(unknown)".to_string()
-                } else {
-                    missing.join(", ")
-                }
-            );
-        }
-    }
-
-    // FFT点数の最小値を計算（--rebin-to-min-fft のとき利用）
-    let target_fft_opt: Option<i32> = if cli.rebin_to_min_fft {
-        entries.iter().map(|e| e.header.fft_point).min()
-    } else {
-        None
+            Vec::new()
+        },
+        ..Default::default()
     };
-    if let Some(target_fft) = target_fft_opt {
-        // 整数倍で揃えられるか検証
-        for e in &entries {
-            let fp = e.header.fft_point;
-            if fp % target_fft != 0 {
-                anyhow::bail!(
-                    "FFT点数 {} を最小 {} にリビンできません（整数倍でない）",
-                    fp,
-                    target_fft
-                );
-            }
-        }
-        // 情報表示（標準出力）
-        println!(
-            "#INFO: Phase rebin to min FFT = {} (does not affect delay/rate)",
-            target_fft
+    let entries: Vec<_> = cli
+        .cor
+        .iter()
+        .map(|s| CorEntry::open(s))
+        .collect::<anyhow::Result<_>>()?;
+    let mut pairs = BTreeSet::new();
+    let mut ants_set = BTreeSet::new();
+    let first = &entries[0];
+    let (_, ts) = read_sector_metadata(&mut io::Cursor::new(&first.mmap[..]), &first.header, 0)?;
+    let obs_freq_hz = first.header.observing_frequency;
+    for e in &entries {
+        anyhow::ensure!(pairs.insert(e.key()), "duplicate baseline {}:{}", e.a, e.b);
+        ants_set.extend([e.a, e.b]);
+        anyhow::ensure!(
+            (e.header.observing_frequency - obs_freq_hz).abs() < 1.0,
+            "global fitting requires a common frequency origin ({})",
+            e.path
         );
-        for e in &entries {
-            let fp = e.header.fft_point;
-            if fp != target_fft {
-                let ratio = fp / target_fft;
-                println!(
-                    "#INFO:   {}-{}: FFT {} -> {} (avg {} bins)",
-                    e.header.station1_name.trim(),
-                    e.header.station2_name.trim(),
-                    fp,
-                    target_fft,
-                    ratio
-                );
-            }
-        }
+    }
+    let pp = entries
+        .iter()
+        .map(|e| e.header.number_of_sector)
+        .min()
+        .unwrap();
+    let ant_names = station_names(&entries, cli.auto_flip.eq_ignore_ascii_case("header"))?;
+    let mut sources = BTreeMap::new();
+    for spec in &cli.source_model {
+        let model = CorEntry::open(spec)?;
+        let Some(obs) = entries.iter().find(|e| e.key() == model.key()) else {
+            anyhow::bail!("no observed baseline matches source model {spec}");
+        };
+        anyhow::ensure!(
+            obs.header.fft_point == model.header.fft_point
+                && obs.header.sampling_speed == model.header.sampling_speed
+                && (obs.header.observing_frequency - model.header.observing_frequency).abs() < 1.0
+                && model.times == obs.times,
+            "source model grid mismatch for {spec}"
+        );
+        anyhow::ensure!(
+            sources.insert(model.key(), model).is_none(),
+            "duplicate source model {spec}"
+        );
     }
 
-    let obs_freq_hz = obs_freq_hz.unwrap_or(0.0);
     if obs_freq_hz <= 0.0 {
         eprintln!("#WARN: observing_frequency が 0 Hz なので rate の s/s 変換をスキップします");
     }
@@ -1050,20 +1120,14 @@ fn main() -> anyhow::Result<()> {
                     }
                 };
                 if let Some((a, b)) = parse_pair(pair) {
-                    match read_bandpass_file(&PathBuf::from(fpath)) {
-                        Ok(v) => {
-                            let key = if a <= b { (a, b) } else { (b, a) };
-                            bp_map.insert(key, v);
-                        }
-                        Err(e) => {
-                            eprintln!("#WARN: 基線BP読み込み失敗 {}:{} -> {}: {}", a, b, fpath, e)
-                        }
-                    }
+                    let key = (a.min(b), a.max(b));
+                    anyhow::ensure!(pairs.contains(&key), "unknown bandpass baseline {pair}");
+                    bp_map.insert(key, read_bandpass_file(std::path::Path::new(fpath))?);
                 } else {
-                    eprintln!("#WARN: --bandpass-bl の基線指定を解釈できません: {}", spec);
+                    anyhow::bail!("invalid --bandpass-bl pair {spec}");
                 }
             } else {
-                eprintln!("#WARN: --bandpass-bl は 'PAIR:FILE' 形式です: {}", spec);
+                anyhow::bail!("expected --bandpass-bl A-B:FILE, received {spec}");
             }
         }
     }
@@ -1087,91 +1151,58 @@ fn main() -> anyhow::Result<()> {
     }
 
     // 時系列ウィンドウの設定（秒→セクタ）
-    let (_fft, _fs, pp, ts) = canonical.unwrap();
+    anyhow::ensure!(
+        num_ant >= auto_antennas,
+        "--antennas is smaller than an input antenna ID"
+    );
+    anyhow::ensure!(
+        num_ant <= u16::MAX as usize + 1,
+        "too many antennas for baselines.bin"
+    );
+    let mut antenna_weights = vec![1.0; num_ant];
+    for spec in &cli.antenna_weight {
+        let (id, w) = spec
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("expected ID:WEIGHT"))?;
+        let id = id.parse::<usize>()?;
+        let w = w.parse::<f64>()?;
+        anyhow::ensure!(
+            ants_set.contains(&id) && w.is_finite() && w > 0.0,
+            "invalid antenna weight {spec}"
+        );
+        antenna_weights[id] = w;
+    }
     let length_sec = cli.length;
     let skip_sec = cli.skip;
+    let skip_sectors = ((skip_sec as f32) / ts).round() as i32;
     let length_sectors = if length_sec == 0 {
-        pp
+        pp - skip_sectors
     } else {
         ((length_sec as f32) / ts).ceil() as i32
     };
-    let skip_sectors = if skip_sec == 0 {
-        0
-    } else {
-        ((skip_sec as f32) / ts).round() as i32
-    };
+    anyhow::ensure!(
+        length_sectors >= 2 && pp - skip_sectors >= length_sectors,
+        "global fringe fitting needs at least two sectors in a complete window"
+    );
     let max_loops = (pp - skip_sectors) / length_sectors;
-    let loop_count = if cli.r#loop <= 0 {
+    let loop_count = if cli.global_only {
+        1
+    } else if cli.r#loop <= 0 {
         max_loops
     } else {
         cli.r#loop.min(max_loops)
     };
 
     // 事前に（もし指定があれば）バンドパスを読み込む（全基線共通 / 基線別）
-    let mut bp_data_all: Option<Vec<num_complex::Complex<f32>>> = None;
-    if let Some(bp) = &cli.bandpass {
-        match read_bandpass_file(bp) {
-            Ok(v) => {
-                bp_data_all = Some(v);
-            }
-            Err(e) => {
-                eprintln!(
-                    "#WARN: バンドパスファイルの読み込みに失敗: {:?}: {} — 補正をスキップします",
-                    bp, e
-                );
-            }
-        }
-    }
+    let bp_data_all = cli
+        .bandpass
+        .as_deref()
+        .map(read_bandpass_file)
+        .transpose()?;
 
-    // 実行パラメータの要約（--cor モード）
     if !cli.no_stdout {
-        let mode = if cli.input.is_some() { "input" } else { "cor" };
-        println!(
-            "#PARAM: mode={} ref={} antennas={} baselines={}",
-            mode,
-            cli.reference,
-            num_ant,
-            entries.len()
-        );
-        if let Some((fft, fs, pp, ts)) = canonical {
-            println!(
-                "#PARAM: header (fft_point={}, fs={} Hz, sectors={}, eff_ts={:.6} s)",
-                fft, fs, pp, ts
-            );
-        }
-        println!(
-            "#PARAM: length={} s skip={} s loop={}",
-            cli.length, cli.skip, cli.r#loop
-        );
-        println!(
-            "#PARAM: search={} rate_padding={} phase_kind={} auto_flip={}",
-            search_enabled, cli.rate_padding, cli.phase_kind, cli.auto_flip
-        );
-        if !cli.rfi.is_empty() {
-            println!("#PARAM: rfi={:?}", cli.rfi);
-        }
-        if let Some(bp) = &cli.bandpass {
-            println!("#PARAM: bandpass={}", bp.display());
-        }
-        println!(
-            "#PARAM: weights crlb_weight={} bw_weight={}",
-            cli.crlb_weight, cli.bw_weight
-        );
-        if let Some(r) = &cli.robust {
-            println!(
-                "#PARAM: robust={} c={:?} iters={}",
-                r, cli.robust_c, cli.robust_iters
-            );
-        }
-        if let Some(mp) = &cli.model {
-            println!("#PARAM: model={}", mp.display());
-        }
-        println!("#PARAM: smooth(kind={}, len={}, poly={}) output(bin_dir={:?} pretty={} plain={} no_stdout={} dump_baseline={} closure_top={})",
-            cli.smooth, cli.smooth_len, cli.smooth_poly, cli.out_dir, cli.pretty, cli.plain, cli.no_stdout, cli.dump_baseline, cli.closure_top);
-        // Redundant thresholds are deprecated; using fixed-name pairs if provided
-        if !cli.redundant_fixed.is_empty() {
-            println!("#PARAM: redundant fixed={}", cli.redundant_fixed.join(","));
-        }
+        eprintln!("# global FFT + S3: ref={} antennas={} baselines={} windows={} sectors/window={} interval={}s",
+            cli.reference, ants_set.len(), entries.len(), loop_count, length_sectors, ts);
     }
 
     let mut out: Box<dyn Write> = if let Some(p) = cli.output.as_ref() {
@@ -1179,229 +1210,6 @@ fn main() -> anyhow::Result<()> {
     } else {
         Box::new(io::stdout())
     };
-
-    // シンプルモード（global_only）: 追加機能を抑制して一発解
-    if cli.global_only {
-        // 時系列ウィンドウ設定
-        let (_fft, _fs, pp, ts) = canonical.unwrap();
-        let length_sec = cli.length;
-        let skip_sec = cli.skip;
-        let length_sectors = if length_sec == 0 {
-            pp
-        } else {
-            ((length_sec as f32) / ts).ceil() as i32
-        };
-        let base_start_idx = if skip_sec == 0 {
-            0
-        } else {
-            ((skip_sec as f32) / ts).round() as i32
-        };
-
-        // ベースラインごとの τ/ṫ と位相（peak）を取得
-        let mut solves: Vec<BaselineSolve> = Vec::new();
-        let mut bl_list: Vec<(usize, usize, f64, f64, f64, f64)> = Vec::new(); // (a,b,tau_s,rate_hz,phase_deg,snr)
-        let mut win_time: Option<chrono::DateTime<chrono::Utc>> = None;
-        let mut phase_map: std::collections::HashMap<(usize, usize), f64> =
-            std::collections::HashMap::new();
-
-        for e in &entries {
-            let mut cursor = std::io::Cursor::new(&e.mmap[..]);
-            let (complex_vec, t0, effective_integ_time) = read_visibility_data(
-                &mut cursor,
-                &e.header,
-                length_sectors,
-                base_start_idx,
-                0,
-                false,
-                &[], // pp_flag_ranges
-            )?;
-            if win_time.is_none() {
-                win_time = Some(t0);
-            }
-            let rfi_ranges: Vec<(usize, usize)> = vec![];
-            let (freq_rate_array, padding_length) = process_fft(
-                &complex_vec,
-                length_sectors,
-                e.header.fft_point,
-                e.header.sampling_speed,
-                &rfi_ranges,
-                cli.rate_padding,
-            );
-            // バンドパス（基線別優先→全体）
-            let mut freq_rate_array = freq_rate_array;
-            let key = if e.a <= e.b { (e.a, e.b) } else { (e.b, e.a) };
-            if let Some(bp) = bp_map.get(&key) {
-                if bp.len() == (e.header.fft_point as usize / 2) {
-                    apply_bandpass_correction(&mut freq_rate_array, bp);
-                } else {
-                    eprintln!(
-                        "#WARN: 基線BP長不一致のためスキップ (bp={}, fft/2={})",
-                        bp.len(),
-                        e.header.fft_point as usize / 2
-                    );
-                }
-            } else if let Some(bp) = &bp_data_all {
-                if bp.len() == (e.header.fft_point as usize / 2) {
-                    apply_bandpass_correction(&mut freq_rate_array, bp);
-                } else {
-                    eprintln!(
-                        "#WARN: バンドパス長がFFT/2と不一致のためスキップ (bp={}, fft/2={})",
-                        bp.len(),
-                        e.header.fft_point as usize / 2
-                    );
-                }
-            }
-            let delay_rate_2d_data_comp =
-                process_ifft(&freq_rate_array, e.header.fft_point, padding_length);
-            // 枠組み上、FrinZArgsを適当に用意
-            let mut argv: Vec<String> = vec!["frinZ".to_string()];
-            if search_enabled {
-                argv.push("--search".to_string());
-            }
-            let args = FrinZArgs::parse_from(argv);
-            let analysis = analyze_results(
-                &freq_rate_array,
-                &delay_rate_2d_data_comp,
-                &e.header,
-                length_sectors,
-                effective_integ_time,
-                &t0,
-                padding_length,
-                &args,
-                args.primary_search_mode(),
-            );
-
-            // cor ファイルの遅延・レートは「ant2 - ant1」。gfrinZ も B-A 系で扱う（符号反転しない）。
-            let tau_s = analysis.residual_delay as f64 / e.header.sampling_speed as f64;
-            let rate_hz = analysis.residual_rate as f64;
-            let snr = analysis.delay_snr as f64;
-            let phase_peak_rad = if cli.phase_kind.to_lowercase().starts_with("f") {
-                (analysis.freq_phase as f64).to_radians()
-            } else {
-                (analysis.delay_phase as f64).to_radians()
-            };
-
-            solves.push(BaselineSolve {
-                a: e.a,
-                b: e.b,
-                tau_s,
-                rate_hz,
-                w_tau: (snr * snr).max(1e-20),
-                w_rate: (snr * snr).max(1e-20),
-                phase_rad: phase_peak_rad,
-                w_phase: (snr * snr).max(1e-20),
-            });
-            phase_map.insert((e.a, e.b), phase_peak_rad);
-            let ph_deg = if cli.phase_kind.to_lowercase().starts_with("f") {
-                analysis.freq_phase as f64
-            } else {
-                analysis.delay_phase as f64
-            };
-            bl_list.push((e.a, e.b, tau_s, rate_hz, ph_deg, snr));
-        }
-
-        // アンテナ解
-        let sol = solve_antenna_tau_rate(num_ant, cli.reference, &solves);
-        let utc = win_time.unwrap_or_else(chrono::Utc::now).to_rfc3339();
-        writeln!(
-            out,
-            "t_idx={} utc={} len_s={:.3}",
-            0,
-            utc,
-            (length_sectors as f32) * ts
-        )?;
-        if obs_freq_hz > 0.0 {
-            writeln!(out, "observing_frequency={:.6} Hz (rate=s/s)", obs_freq_hz)?;
-        }
-        // Baseline-based fringe search results (for comparison)
-        writeln!(out, "Baselines:")?;
-        writeln!(
-            out,
-            "a-b  name                    tau [s]         rate [s/s]       phase [deg]"
-        )?;
-        writeln!(
-            out,
-            "---- ----------------------- --------------- --------------- ---------------"
-        )?;
-        for (a, b, tau, rate, ph, snr) in &bl_list {
-            let na = ant_names.get(a).cloned().unwrap_or_else(|| "?".to_string());
-            let nb = ant_names.get(b).cloned().unwrap_or_else(|| "?".to_string());
-            writeln!(
-                out,
-                "{:>1}-{:>1}  {:<23} {:>15.6} {:>15.6e} {:>15.3}",
-                a,
-                b,
-                format!("{}-{} (SNR={:.1})", na, nb, snr),
-                *tau,
-                rate_to_ss(*rate, obs_freq_hz),
-                *ph
-            )?;
-        }
-        let mut names_line = String::new();
-        let mut keys: Vec<usize> = ant_names.keys().cloned().collect();
-        keys.sort_unstable();
-        for k in keys {
-            let name = ant_names.get(&k).unwrap();
-            names_line.push_str(&format!(
-                " {}={}{}",
-                k,
-                name,
-                if k == cli.reference { "(ref)" } else { "" }
-            ));
-        }
-        writeln!(out, "Antennas:{}", names_line)?;
-        writeln!(out, "idx  name                tau [s]         rate [s/s]")?;
-        writeln!(
-            out,
-            "---- ------------------- --------------- ---------------"
-        )?;
-        for ant in 0..num_ant {
-            let name = ant_names.get(&ant).unwrap();
-            let mark = if ant == cli.reference { " (ref)" } else { "" };
-            writeln!(
-                out,
-                "{:<4}{:<19}{:>15.6e} {:>15.6e}",
-                ant,
-                format!("{}{}", name, mark),
-                sol.tau_s[ant],
-                rate_to_ss(sol.rate_hz[ant], obs_freq_hz)
-            )?;
-        }
-        // クロージャ（三角が構成できるとき）
-        if num_ant >= 3 {
-            // 3局だけのときに限り (0,1,2) で表示（一般化は割愛）
-            if phase_map.contains_key(&(0, 1))
-                && phase_map.contains_key(&(1, 2))
-                && (phase_map.contains_key(&(2, 0)) || phase_map.contains_key(&(0, 2)))
-            {
-                let p01 = phase_map
-                    .get(&(0, 1))
-                    .copied()
-                    .or_else(|| phase_map.get(&(1, 0)).map(|v| -*v))
-                    .unwrap();
-                let p12 = phase_map
-                    .get(&(1, 2))
-                    .copied()
-                    .or_else(|| phase_map.get(&(2, 1)).map(|v| -*v))
-                    .unwrap();
-                let p20 = phase_map
-                    .get(&(2, 0))
-                    .copied()
-                    .or_else(|| phase_map.get(&(0, 2)).map(|v| -*v))
-                    .unwrap();
-                let wrap = |x: f64| {
-                    let mut y = (x + std::f64::consts::PI) % (2.0 * std::f64::consts::PI);
-                    if y < 0.0 {
-                        y += 2.0 * std::f64::consts::PI;
-                    }
-                    y - std::f64::consts::PI
-                };
-                let cp = wrap(p01 + p12 + p20).to_degrees().abs();
-                writeln!(out, "Closure phase (peak-based): {:.3} deg", cp)?;
-            }
-        }
-        return Ok(());
-    }
 
     // バイナリ出力（solutions.bin, baselines.bin）準備
     let out_dir = cli.out_dir.clone().unwrap_or_else(|| {
@@ -1420,11 +1228,16 @@ fn main() -> anyhow::Result<()> {
             PathBuf::from("gfrinZ_out") // Fallback
         }
     });
-    std::fs::create_dir_all(&out_dir)?;
-    let sol_path = out_dir.join("solutions.bin");
-    let bln_path = out_dir.join("baselines.bin");
-    let mut sol_f = BufWriter::new(File::create(&sol_path)?);
-    let mut bln_f = BufWriter::new(File::create(&bln_path)?);
+    let binary = |name: &str| -> io::Result<Box<dyn Write>> {
+        if cli.global_only {
+            return Ok(Box::new(io::sink()));
+        }
+        std::fs::create_dir_all(&out_dir)?;
+        Ok(Box::new(BufWriter::new(File::create(out_dir.join(name))?)))
+    };
+    let mut sol_f = binary("solutions.bin")?;
+    let mut bln_f = binary("baselines.bin")?;
+    let mut phase_f = binary("phases.bin")?;
 
     // ヘッダ: magic(4), version(u32), num_windows(u32), num_ant(u32)
     fn write_u32_le<W: Write>(w: &mut W, v: u32) -> io::Result<()> {
@@ -1453,6 +1266,11 @@ fn main() -> anyhow::Result<()> {
     write_u32_le(&mut sol_f, 1)?; // version
     write_u32_le(&mut sol_f, loop_count as u32)?; // num_windows
     write_u32_le(&mut sol_f, num_ant as u32)?; // num_ant
+
+    phase_f.write_all(b"gphi")?;
+    write_u32_le(&mut phase_f, 1)?;
+    write_u32_le(&mut phase_f, loop_count as u32)?;
+    write_u32_le(&mut phase_f, num_ant as u32)?;
 
     // baselines.bin header
     bln_f.write_all(b"gbln")?;
@@ -1483,7 +1301,7 @@ fn main() -> anyhow::Result<()> {
             .map(|(k, v)| format!("{}={}", k, v))
             .collect::<Vec<_>>()
             .join(", ");
-        println!("# Antennas: {}", mapping);
+        eprintln!("# Antennas: {}", mapping);
     }
 
     // スムージング関連（--corモードのみ）
@@ -1494,21 +1312,27 @@ fn main() -> anyhow::Result<()> {
         len_s: f32,
         tau: Vec<f64>,
         rate: Vec<f64>,
+        phase: Vec<f64>,
+        diagnostics: serde_json::Value,
         utc: String,
     }
-    let smooth_kind = parse_smooth_kind(&cli.smooth);
+    let smooth_kind = if cli.global_only {
+        SmoothKind::None
+    } else {
+        parse_smooth_kind(&cli.smooth)
+    };
     let mut win_solutions: Vec<WinSol> = Vec::new();
 
     // モデル（FRNMOD相当）を読み込み
     #[derive(Deserialize)]
     struct ModelRec {
-        #[serde(default)]
         t_idx: Option<i64>,
         tau_s: Vec<f64>,
         rate_hz: Vec<f64>,
+        phase_rad: Option<Vec<f64>>,
     }
-    let mut model_default: Option<(Vec<f64>, Vec<f64>)> = None;
-    let mut model_map: BTreeMap<i64, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
+    let mut model_default = vec![Station::default(); num_ant];
+    let mut model_map = BTreeMap::new();
     if let Some(mp) = &cli.model {
         let f = File::open(mp)?;
         let rdr = BufReader::new(f);
@@ -1523,50 +1347,45 @@ fn main() -> anyhow::Result<()> {
                     anyhow::bail!("model JSON parse error at line {}: {}", lineno + 1, e);
                 }
             };
+            let phase = m.phase_rad.unwrap_or_else(|| vec![0.0; num_ant]);
+            anyhow::ensure!(
+                m.tau_s.len() >= num_ant && m.rate_hz.len() >= num_ant && phase.len() >= num_ant,
+                "model line {} does not cover all antennas",
+                lineno + 1
+            );
+            let at = |a: usize| Station {
+                tau_s: m.tau_s[a],
+                rate_hz: m.rate_hz[a],
+                phase_rad: phase[a],
+            };
+            let stations = (0..num_ant)
+                .map(|a| at(a).difference(at(cli.reference)))
+                .collect();
             if let Some(t) = m.t_idx {
-                model_map.insert(t, (m.tau_s, m.rate_hz));
+                model_map.insert(t, stations);
             } else {
-                model_default = Some((m.tau_s, m.rate_hz));
+                model_default = stations;
             }
         }
     }
 
     // 位相ソースの選択（delay or frequency）
-    let _phase_use_freq = cli.phase_kind.to_lowercase().starts_with("f");
+    let phase_use_freq = cli.phase_kind.to_lowercase().starts_with("f");
 
     // 自動符号整合のモード
     let auto_flip_mode = cli.auto_flip.to_lowercase();
 
     for l1 in 0..loop_count {
         let base_start_idx = skip_sectors + l1 * length_sectors;
-        if base_start_idx < 0 {
-            anyhow::bail!("負の開始インデックス: {}", base_start_idx);
-        }
-        let base_start_idx_us = base_start_idx as usize;
-        if base_start_idx_us >= entries[0].times.len() {
-            anyhow::bail!(
-                "開始インデックスが範囲外: {} >= {}",
-                base_start_idx_us,
-                entries[0].times.len()
-            );
-        }
-
-        // 完全同期前提: 各 .cor のこの開始セクタの時刻が完全一致していることを検証
-        let base_sec = entries[0].times[base_start_idx_us];
-        for e in &entries[1..] {
-            if base_start_idx_us >= e.times.len() {
-                anyhow::bail!(
-                    "{}: 開始インデックスが範囲外: {} >= {}",
-                    e.path,
-                    base_start_idx_us,
-                    e.times.len()
-                );
-            }
-            let sec = e.times[base_start_idx_us];
-            if sec != base_sec {
-                anyhow::bail!("時刻不一致: {} の開始時刻 {} != 基準 {} (インデックス {}), 入力の完全同期を確認してください", e.path, sec, base_sec, base_start_idx_us);
-            }
-        }
+        let start = base_start_idx as usize;
+        let end = start + length_sectors as usize;
+        let epochs = &entries[0].times[start..end];
+        let times: Vec<_> = epochs
+            .iter()
+            .map(|&t| (t - epochs[0]) as f64 * 1e-9)
+            .collect();
+        let prior = model_map.get(&i64::from(l1)).unwrap_or(&model_default);
+        let mut data = Vec::with_capacity(entries.len());
 
         // 各基線の窓を同一 index で読み出し、解析
         let mut solves: Vec<BaselineSolve> = Vec::new();
@@ -1576,15 +1395,11 @@ fn main() -> anyhow::Result<()> {
 
         let mut sign_flips: Vec<(usize, usize)> = Vec::new();
         for e in &entries {
-            if base_start_idx_us + (length_sectors as usize) > e.times.len() {
-                anyhow::bail!(
-                    "{}: 窓が範囲外に出ます (start {} + len {} > {})",
-                    e.path,
-                    base_start_idx_us,
-                    length_sectors,
-                    e.times.len()
-                );
-            }
+            anyhow::ensure!(
+                &e.times[start..end] == epochs,
+                "sector timestamps do not match in window {l1} ({})",
+                e.path
+            );
             let mut cursor = std::io::Cursor::new(&e.mmap[..]);
             let (mut complex_vec, t0, effective_integ_time) = read_visibility_data(
                 &mut cursor,
@@ -1599,104 +1414,66 @@ fn main() -> anyhow::Result<()> {
                 win_time = Some(t0);
             }
 
-            // FRNMOD相当: モデルで位相除去（baseline毎）
-            if cli.model.is_some() {
-                let model = model_map.get(&(l1 as i64)).or(model_default.as_ref());
-                if let Some((tau_ant, rate_ant)) = model {
-                    if e.a < tau_ant.len() && e.b < tau_ant.len() {
-                        let dt = tau_ant[e.a] - tau_ant[e.b]; // [s]
-                        let dr = rate_ant[e.a] - rate_ant[e.b]; // [Hz]
-                                                                // apply: for each time row r and freq bin k
-                        let fft_half = (e.header.fft_point / 2) as usize;
-                        let dt_s = dt as f32;
-                        let dr_hz = dr as f32;
-                        let df_hz = e.header.sampling_speed as f32 / e.header.fft_point as f32;
-                        for r in 0..(length_sectors as usize) {
-                            let tsec = r as f32 * effective_integ_time;
-                            let rate_factor = num_complex::Complex::<f32>::new(
-                                0.0,
-                                -2.0 * std::f32::consts::PI * dr_hz * tsec,
-                            )
-                            .exp();
-                            for k in 0..fft_half {
-                                let f_hz = k as f32 * df_hz;
-                                let delay_factor = num_complex::Complex::<f32>::new(
-                                    0.0,
-                                    -2.0 * std::f32::consts::PI * dt_s * f_hz,
-                                )
-                                .exp();
-                                let idx = r * fft_half + k;
-                                complex_vec[idx] *= rate_factor * delay_factor;
-                            }
-                        }
+            let source = if let Some(m) = sources.get(&e.key()) {
+                let (mut values, _, _) = read_visibility_data(
+                    &mut io::Cursor::new(&m.mmap[..]),
+                    &m.header,
+                    length_sectors,
+                    base_start_idx,
+                    0,
+                    false,
+                    &[],
+                )?;
+                if m.a != e.a {
+                    for z in &mut values {
+                        *z = z.conj();
                     }
                 }
+                Some(values)
+            } else {
+                None
+            };
+            let reverse = auto_flip_mode == "header" && ant_names[&e.a] != e.header.station1_name;
+            if reverse {
+                sign_flips.push((e.a, e.b));
             }
+            prepare_visibilities(
+                &mut complex_vec,
+                e,
+                &times,
+                Corrections {
+                    bp: bp_map
+                        .get(&e.key())
+                        .or(bp_data_all.as_ref())
+                        .map(Vec::as_slice),
+                    source: source.as_deref(),
+                    prior: prior[e.a].difference(prior[e.b]),
+                    reverse,
+                    rfi: &cli.rfi,
+                },
+            )?;
+            let channels = e.header.fft_point as usize / 2;
+            let df = e.header.sampling_speed as f64 / e.header.fft_point as f64;
+            data.push(fringe::Baseline::new(
+                e.a,
+                e.b,
+                channels,
+                df,
+                &complex_vec,
+                source.as_deref(),
+                antenna_weights[e.a] * antenna_weights[e.b],
+            ));
 
-            // 位相評価用の周波数リビン配列（遅延/レートの探索には影響させない）
-            let mut phase_vec: Option<(Vec<num_complex::Complex<f32>>, i32)> = None;
-            if let Some(target_fft) = target_fft_opt {
-                if e.header.fft_point != target_fft {
-                    let ratio = (e.header.fft_point / target_fft) as usize;
-                    let in_half = (e.header.fft_point / 2) as usize;
-                    let out_half = (target_fft / 2) as usize;
-                    let mut rebinned = vec![
-                        num_complex::Complex::<f32>::new(0.0, 0.0);
-                        (length_sectors as usize) * out_half
-                    ];
-                    for r in 0..(length_sectors as usize) {
-                        let r_in_off = r * in_half;
-                        let r_out_off = r * out_half;
-                        for k in 0..out_half {
-                            let mut acc = num_complex::Complex::<f32>::new(0.0, 0.0);
-                            let base = r_in_off + k * ratio;
-                            for j in 0..ratio {
-                                acc += complex_vec[base + j];
-                            }
-                            rebinned[r_out_off + k] = acc / (ratio as f32);
-                        }
-                    }
-                    phase_vec = Some((rebinned, target_fft));
-                }
-            }
-
-            // RFI 除外レンジ計算（MHz単位）
-            let bw_mhz = e.header.sampling_speed as f32 / 2.0 / 1_000_000.0;
-            let rbw_mhz = (bw_mhz / e.header.fft_point as f32) * 2.0;
-            let rfi_ranges = parse_rfi_ranges(&cli.rfi, rbw_mhz).unwrap_or_else(|_| vec![]);
+            // Independent baseline peaks are diagnostics, not the observations
+            // passed to the global least-squares solver.
             let (freq_rate_array, padding_length) = process_fft(
                 &complex_vec,
                 length_sectors,
                 e.header.fft_point,
                 e.header.sampling_speed,
-                &rfi_ranges,
+                &[],
                 cli.rate_padding,
             );
-            // バンドパス補正（基線別優先→全体）。サイズが一致する場合のみ適用
-            let mut freq_rate_array = freq_rate_array;
-            let key = if e.a <= e.b { (e.a, e.b) } else { (e.b, e.a) };
-            if let Some(bp) = bp_map.get(&key) {
-                if bp.len() == (e.header.fft_point as usize / 2) {
-                    apply_bandpass_correction(&mut freq_rate_array, bp);
-                } else {
-                    eprintln!(
-                        "#WARN: 基線BP長不一致のためスキップ (bp={}, fft/2={})",
-                        bp.len(),
-                        e.header.fft_point as usize / 2
-                    );
-                }
-            } else if let Some(bp) = &bp_data_all {
-                if bp.len() == (e.header.fft_point as usize / 2) {
-                    apply_bandpass_correction(&mut freq_rate_array, bp);
-                } else {
-                    eprintln!(
-                        "#WARN: バンドパス長がFFT/2と不一致のためスキップ (bp={}, fft/2={})",
-                        bp.len(),
-                        e.header.fft_point as usize / 2
-                    );
-                }
-            }
-
             let delay_rate_2d_data_comp =
                 process_ifft(&freq_rate_array, e.header.fft_point, padding_length);
 
@@ -1712,58 +1489,20 @@ fn main() -> anyhow::Result<()> {
                 args.primary_search_mode(),
             );
 
-            let mut tau_s = analysis.residual_delay as f64 / e.header.sampling_speed as f64;
-            let mut rate_hz = analysis.residual_rate as f64;
+            let tau_s = analysis.residual_delay as f64 / e.header.sampling_speed as f64;
+            let rate_hz = analysis.residual_rate as f64;
             let snr = analysis.delay_snr as f64;
-            // Baseline phase definitions
-            // peak-based (from analysis): degrees -> radians
-            let _phase_peak_rad = if _phase_use_freq {
-                (analysis.freq_phase as f64).to_radians()
-            } else {
-                (analysis.delay_phase as f64).to_radians()
-            };
-            // derotated-mean (common-basis) for stable averaging
-            let (phase_src, phase_fft) = if let Some((pbins, pfft)) = &phase_vec {
-                (&pbins[..], *pfft)
-            } else {
-                (&complex_vec[..], e.header.fft_point)
-            };
-            let phase_mean_rad = derotated_mean_phase(
-                phase_src,
-                length_sectors,
-                phase_fft,
-                e.header.sampling_speed,
-                effective_integ_time,
-                tau_s,
-                rate_hz,
+            let phase_rad = mean_phase(
+                &complex_vec,
+                channels,
+                df,
+                &times,
+                Station {
+                    tau_s,
+                    rate_hz,
+                    phase_rad: 0.0,
+                },
             );
-            // use mean phase for internal weighting, but also keep peak for diagnostics
-            let mut phase_rad = phase_mean_rad;
-
-            // 自動位相符号の整合
-            if auto_flip_mode == "header" {
-                // header の station1/2 名称とアンテナID対応から A:B が逆なら反転
-                let mut name_to_id: BTreeMap<String, usize> = BTreeMap::new();
-                for (id, name) in &ant_names {
-                    name_to_id.insert(name.clone(), *id);
-                }
-                if let (Some(&s1), Some(&s2)) = (
-                    name_to_id.get(&e.header.station1_name),
-                    name_to_id.get(&e.header.station2_name),
-                ) {
-                    if s1 == e.b && s2 == e.a {
-                        tau_s *= -1.0;
-                        rate_hz *= -1.0;
-                        phase_rad *= -1.0;
-                        eprintln!(
-                            "#INFO: flipped sign (header) for baseline {}:{} (file order {}->{})",
-                            e.a, e.b, e.header.station1_name, e.header.station2_name
-                        );
-                        sign_flips.push((e.a, e.b));
-                    }
-                }
-            } // triangle モードではデータの符号は変更しない（解析上の位相向きだけ合わせる）
-              // 重み計算
             let w_tau: f64;
             let w_rate: f64;
             if cli.crlb_weight {
@@ -1805,19 +1544,18 @@ fn main() -> anyhow::Result<()> {
                 "rate_hz": rate_hz,
                 "rate_s_per_s": rate_to_ss(rate_hz, obs_freq_hz),
                 "snr": snr,
+                "phase_rad": phase_rad,
                 "weight_tau": w_tau,
                 "weight_rate": w_rate,
-                "phase_deg_peak": if _phase_use_freq { analysis.freq_phase as f64 } else { analysis.delay_phase as f64 },
+                "phase_deg_peak": if phase_use_freq { analysis.freq_phase as f64 } else { analysis.delay_phase as f64 },
             }));
         }
 
-        // 初期解（残差ベース）
-        let sol_res = solve_antenna_tau_rate(num_ant, cli.reference, &solves);
-        // 出力用の総和解（既定は残差=総和）。--model 指定時はモデルを加算
-        let mut sol = sol_res.clone();
-
-        // ロバスト再重み付け（IRLS）
+        // Optional robust baseline diagnostics can downweight suspect
+        // baselines. Never substitute the peak-based estimates for the S3 fit.
         if let Some(kind) = &cli.robust {
+            let mut sol = solve_antenna_tau_rate(num_ant, cli.reference, &solves);
+            let weights: Vec<_> = solves.iter().map(|s| s.w_phase).collect();
             let kind_l = kind.to_lowercase();
             let default_c = if kind_l == "huber" { 1.345 } else { 4.685 };
             let c = cli.robust_c.unwrap_or(default_c);
@@ -1897,22 +1635,50 @@ fn main() -> anyhow::Result<()> {
                 // 以降の表示・位相解には更新後の重みを使う
                 solves = new_solves;
             }
-        }
-        // --model を適用した場合、出力は（モデル + 残差）= 総和解にする
-        if cli.model.is_some() {
-            if let Some((tau0, rate0)) = model_map
-                .get(&(l1 as i64))
-                .cloned()
-                .or_else(|| model_default.clone())
-            {
-                for (ant, &tau) in tau0.iter().enumerate().take(num_ant) {
-                    sol.tau_s[ant] += tau;
-                }
-                for (ant, &rate) in rate0.iter().enumerate().take(num_ant) {
-                    sol.rate_hz[ant] += rate;
-                }
+            for ((bl, s), w) in data.iter_mut().zip(&solves).zip(weights) {
+                bl.reweight(s.w_phase / w);
             }
         }
+        let fit = fringe::fit(
+            &data,
+            &fringe::Options {
+                antennas: num_ant,
+                reference: cli.reference,
+                times: &times,
+                interval: f64::from(ts),
+                padding: cli.rate_padding,
+                search: search_enabled,
+                delay_window: &cli.delay_window,
+                rate_window: &cli.rate_window,
+                max_iter: cli.max_iter,
+            },
+        )?;
+        if !fit.converged {
+            eprintln!(
+                "#WARN: window {l1}: S3 fit did not converge in {} steps",
+                fit.iterations
+            );
+        }
+        let sol_res = global_ls::AntennaSolution {
+            tau_s: fit.stations.iter().map(|s| s.tau_s).collect(),
+            rate_hz: fit.stations.iter().map(|s| s.rate_hz).collect(),
+        };
+        let mut sol = sol_res.clone();
+        let mut phi_ant = Vec::with_capacity(num_ant);
+        for (a, s) in fit.stations.iter().enumerate() {
+            sol.tau_s[a] += prior[a].tau_s;
+            sol.rate_hz[a] += prior[a].rate_hz;
+            let phase = s.phase_rad + prior[a].phase_rad;
+            phi_ant.push(phase.sin().atan2(phase.cos()));
+        }
+        let diagnostics = serde_json::json!({
+            "method": "Schwab-Cotton S3",
+            "last_step_rad": fit.last_step_rad,
+            "parameters": 3 * (ants_set.len() - 1),
+            "dof": fit.samples - 3 * (ants_set.len() - 1),
+            "samples": fit.samples, "paths": fit.paths, "iterations": fit.iterations,
+            "converged": fit.converged, "initial_mean_s3": fit.initial_loss, "mean_s3": fit.loss,
+        });
 
         let utc = win_time.unwrap_or_else(chrono::Utc::now).to_rfc3339();
         // バイナリ: solutions.bin へ書き込み（RAW）
@@ -1927,6 +1693,12 @@ fn main() -> anyhow::Result<()> {
             write_f64_le(&mut sol_f, *v)?;
         }
 
+        write_i32_le(&mut phase_f, l1)?;
+        write_i64_le(&mut phase_f, unix_sec)?;
+        write_f32_le(&mut phase_f, length_sectors as f32 * ts)?;
+        for &phase in &phi_ant {
+            write_f64_le(&mut phase_f, phase)?;
+        }
         // バイナリ: baselines.bin へ書き込み（a,b,tau,rate,snr,w_tau,w_rate）
         for bj in &baselines_json {
             let a = bj["a"].as_u64().unwrap_or(0) as u16;
@@ -1955,16 +1727,41 @@ fn main() -> anyhow::Result<()> {
                 t_idx: l1,
                 unix_sec,
                 len_s: (length_sectors as f32) * ts,
+                phase: phi_ant,
+                diagnostics,
                 tau: sol.tau_s.clone(),
                 rate: sol.rate_hz.clone(),
                 utc: utc.clone(),
             });
             continue;
         }
-        if cli.no_stdout {
+        if cli.no_stdout && cli.output.is_none() {
             continue;
         }
-        if cli.pretty {
+        if cli.pretty || cli.global_only {
+            writeln!(
+                out,
+                "Global FFT + S3: samples={} steps={} converged={} mean S3={:.8e} -> {:.8e}",
+                fit.samples, fit.iterations, fit.converged, fit.initial_loss, fit.loss
+            )?;
+            if cli.global_only || cli.dump_baseline {
+                writeln!(
+                    out,
+                    "Baseline peaks: a-b   tau [s]    rate [Hz]    phase [deg]    SNR"
+                )?;
+                for (bl, bj) in solves.iter().zip(&baselines_json) {
+                    writeln!(
+                        out,
+                        "{}-{}  {:.8e} {:.8e} {:.3} {:.2}",
+                        bl.a,
+                        bl.b,
+                        bl.tau_s,
+                        bl.rate_hz,
+                        bl.phase_rad.to_degrees(),
+                        bj["snr"].as_f64().unwrap_or_default()
+                    )?;
+                }
+            }
             // Build diagnostics
             // Connectivity from solves (final weights)
             let mut adj: std::collections::HashMap<usize, Vec<usize>> =
@@ -2094,7 +1891,7 @@ fn main() -> anyhow::Result<()> {
             // (already printed above; avoid duplicate)
             writeln!(
                 out,
-                "Residual RMSE: tau={:.3e} s, rate={:.3e} s/s",
+                "Baseline peak RMSE: tau={:.3e} s, rate={:.3e} s/s",
                 rmse_tau_s, rmse_rate_ss
             )?;
             if !sign_flips.is_empty() {
@@ -2116,29 +1913,12 @@ fn main() -> anyhow::Result<()> {
                 cond_txt
             )?;
 
-            // Antenna phase (global) via angular synchronization
-            let phi_ant = solve_antenna_phase(num_ant, cli.reference, &solves);
             // Closure phase stats over available triangles
             let mut phase_map: std::collections::HashMap<(usize, usize), f64> =
                 std::collections::HashMap::new();
-            // Prefer peak-based phase saved in baselines_json; fallback to stored mean phase
-            if !baselines_json.is_empty() {
-                for bj in &baselines_json {
-                    let a = bj["a"].as_u64().unwrap_or(0) as usize;
-                    let b = bj["b"].as_u64().unwrap_or(0) as usize;
-                    if !visited.contains(&a) || !visited.contains(&b) {
-                        continue;
-                    }
-                    if let Some(pd) = bj.get("phase_deg_peak").and_then(|x| x.as_f64()) {
-                        phase_map.insert((a, b), pd.to_radians());
-                    }
-                }
-            }
-            if phase_map.is_empty() {
-                for s in &solves {
-                    if s.w_phase > 0.0 && visited.contains(&s.a) && visited.contains(&s.b) {
-                        phase_map.insert((s.a, s.b), s.phase_rad);
-                    }
+            for s in &solves {
+                if s.w_phase > 0.0 && visited.contains(&s.a) && visited.contains(&s.b) {
+                    phase_map.insert((s.a, s.b), s.phase_rad);
                 }
             }
             let wrap = |x: f64| -> f64 {
@@ -2395,11 +2175,11 @@ fn main() -> anyhow::Result<()> {
             // NOTE: Single-window ad-hoc double fit removed; use time-series fit in upcoming --fit-model.
             writeln!(
                 out,
-                "idx  name                tau [s]         rate [s/s]       phase [deg]"
+                "idx  name                tau [s]         rate [Hz]       rate [s/s]       phase [deg]"
             )?;
             writeln!(
                 out,
-                "---- ------------------- --------------- --------------- ---------------"
+                "---- ------------------- --------------- --------------- --------------- ---------------"
             )?;
             for (ant, &phase) in phi_ant.iter().enumerate().take(num_ant) {
                 let name = ant_names
@@ -2409,10 +2189,11 @@ fn main() -> anyhow::Result<()> {
                 let mark = if ant == cli.reference { " (ref)" } else { "" };
                 writeln!(
                     out,
-                    "{:<4}{:<19}{:>15.6e} {:>15.6e} {:>15.3}",
+                    "{:<4}{:<19}{:>15.6e} {:>15.6e} {:>15.6e} {:>15.3}",
                     ant,
                     format!("{}{}", name, mark),
                     sol.tau_s[ant],
+                    sol.rate_hz[ant],
                     rate_to_ss(sol.rate_hz[ant], obs_freq_hz),
                     phase.to_degrees()
                 )?;
@@ -2432,12 +2213,13 @@ fn main() -> anyhow::Result<()> {
                 .join(",");
             writeln!(
                 out,
-                "t_idx={} utc={} len_s={:.3} tau_s=[{}] rate_ss=[{}]",
+                "t_idx={} utc={} len_s={:.3} tau_s=[{}] rate_ss=[{}] phase_rad={:?}",
                 l1,
                 utc,
                 (length_sectors as f32) * ts,
                 tau_str,
-                rate_str
+                rate_str,
+                phi_ant
             )?;
         } else {
             // Recompute diagnostics for JSON
@@ -2636,6 +2418,7 @@ fn main() -> anyhow::Result<()> {
                         "id": idx,
                         "name": name,
                         "tau_s": tau,
+                        "phase_rad": phi_ant[idx],
                         "rate_hz": sol.rate_hz[idx],
                         "rate_s_per_s": rate_ss[idx],
                     })
@@ -2646,6 +2429,8 @@ fn main() -> anyhow::Result<()> {
                 "t_idx": l1,
                 "utc": utc,
                 "tau_s": sol.tau_s,
+                "phase_rad": phi_ant,
+                "global_fit": diagnostics,
                 "rate_s_per_s": rate_ss,
                 "rate_hz": sol.rate_hz,
                 "observing_frequency_hz": obs_freq_hz,
@@ -2857,10 +2642,13 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             if !cli.pretty {
-                write_json_pretty(&mut *out, &obj)?;
+                write_json_line(&mut *out, &obj)?;
             }
         }
     }
+    sol_f.flush()?;
+    phase_f.flush()?;
+    bln_f.flush()?;
     // スムージングの適用と後処理（--cor モード）
     if smooth_kind != SmoothKind::None {
         // series を平滑化
@@ -2873,68 +2661,6 @@ fn main() -> anyhow::Result<()> {
         let wlen = cli.smooth_len.max(1);
         let poly = cli.smooth_poly.max(0);
 
-        fn smooth_ma(series: &[f64], w: usize) -> Vec<f64> {
-            let n = series.len();
-            let k = w / 2;
-            let mut out = vec![0.0; n];
-            for (i, output) in out.iter_mut().enumerate() {
-                let s = i.saturating_sub(k);
-                let e = min(n - 1, i + k);
-                let mut sum = 0.0;
-                let mut cnt = 0usize;
-                for &value in &series[s..=e] {
-                    sum += value;
-                    cnt += 1;
-                }
-                *output = if cnt > 0 {
-                    sum / (cnt as f64)
-                } else {
-                    series[i]
-                };
-            }
-            out
-        }
-        fn smooth_sg(series: &[f64], w: usize, p: usize) -> Vec<f64> {
-            let n = series.len();
-            let mut out = vec![0.0; n];
-            for (i, output) in out.iter_mut().enumerate() {
-                let k = w / 2;
-                let l = i.saturating_sub(k);
-                let r = min(n - 1, i + k);
-                // センターを i として局所多項式回帰（x=0 を中心）
-                let m = p + 1;
-                let mut ata = vec![vec![0.0f64; m]; m];
-                let mut atb = vec![0.0f64; m];
-                for (j, y_ref) in series.iter().enumerate().take(r + 1).skip(l) {
-                    let x = (j as isize - i as isize) as f64;
-                    // ベクトル v = [1, x, x^2, ...]
-                    let mut v = vec![1.0f64; m];
-                    for d in 1..m {
-                        v[d] = v[d - 1] * x;
-                    }
-                    let y = *y_ref;
-                    for a in 0..m {
-                        atb[a] += v[a] * y;
-                        for b in 0..m {
-                            ata[a][b] += v[a] * v[b];
-                        }
-                    }
-                }
-                // 解く（LU）
-                let ata_m = DMatrix::<f64>::from_row_slice(
-                    m,
-                    m,
-                    &ata.iter()
-                        .flat_map(|r| r.iter())
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                );
-                let atb_v = DVector::<f64>::from_row_slice(&atb);
-                let coeff = ata_m.lu().solve(&atb_v).unwrap_or(DVector::<f64>::zeros(m));
-                *output = coeff[0]; // x=0 の推定値
-            }
-            out
-        }
         // 平滑化を適用
         let mut smoothed: Vec<WinSol> = win_solutions.clone();
         for ant in 0..ant_n {
@@ -2979,7 +2705,7 @@ fn main() -> anyhow::Result<()> {
         }
 
         // テキスト出力（smoothed 値）
-        if !cli.no_stdout {
+        if !cli.no_stdout || cli.output.is_some() {
             if cli.pretty {
                 // Antenna mapping once
                 let mapping = ant_names
@@ -2987,14 +2713,17 @@ fn main() -> anyhow::Result<()> {
                     .map(|(k, v)| format!("{}={}", k, v))
                     .collect::<Vec<_>>()
                     .join(", ");
-                println!("# Antennas: {}", mapping);
+                eprintln!("# Antennas: {}", mapping);
                 for w in smoothed.iter() {
                     writeln!(
                         out,
                         "t_idx={} utc={} len_s={:.3} (smoothed)",
                         w.t_idx, w.utc, w.len_s
                     )?;
-                    writeln!(out, "idx  name                tau [s]         rate [s/s]")?;
+                    writeln!(
+                        out,
+                        "idx  name                tau [s]         rate [s/s]        phase [deg]"
+                    )?;
                     writeln!(
                         out,
                         "---- ------------------- --------------- ---------------"
@@ -3007,11 +2736,12 @@ fn main() -> anyhow::Result<()> {
                         let mark = if ant == cli.reference { " (ref)" } else { "" };
                         writeln!(
                             out,
-                            "{:<4}{:<19}{:>15.6e} {:>15.6e}",
+                            "{:<4}{:<19}{:>15.6e} {:>15.6e} {:>15.3}",
                             ant,
                             format!("{}{}", name, mark),
                             w.tau[ant],
-                            rate_to_ss(w.rate[ant], obs_freq_hz)
+                            rate_to_ss(w.rate[ant], obs_freq_hz),
+                            w.phase[ant].to_degrees()
                         )?;
                     }
                 }
@@ -3031,8 +2761,8 @@ fn main() -> anyhow::Result<()> {
                         .join(",");
                     writeln!(
                         out,
-                        "t_idx={} utc={} len_s={:.3} tau_s=[{}] rate_ss=[{}] (smoothed)",
-                        w.t_idx, w.utc, w.len_s, tau_str, rate_str
+                        "t_idx={} utc={} len_s={:.3} tau_s=[{}] rate_ss=[{}] phase_rad={:?} (smoothed)",
+                        w.t_idx, w.utc, w.len_s, tau_str, rate_str, w.phase
                     )?;
                 }
             } else {
@@ -3052,17 +2782,20 @@ fn main() -> anyhow::Result<()> {
                                 "id": idx,
                                 "name": name,
                                 "tau_s": tau,
+                                "phase_rad": w.phase[idx],
                                 "rate_hz": w.rate[idx],
                                 "rate_s_per_s": rate_ss[idx],
                             })
                         })
                         .collect();
-                    write_json_pretty(
+                    write_json_line(
                         &mut *out,
                         &serde_json::json!({
                             "t_idx": w.t_idx,
                             "utc": w.utc,
                             "tau_s": w.tau,
+                            "phase_rad": w.phase,
+                            "global_fit": w.diagnostics,
                             "rate_s_per_s": rate_ss,
                             "rate_hz": w.rate,
                             "observing_frequency_hz": obs_freq_hz,

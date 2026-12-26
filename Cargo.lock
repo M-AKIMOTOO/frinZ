@@ -1303,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "frinZ-tools"
-version = "4.6.0"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "astro",

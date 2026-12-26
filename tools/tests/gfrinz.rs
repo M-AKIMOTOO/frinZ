@@ -117,10 +117,33 @@ fn fits_native_cor_with_source_model_flags_reversed_header_and_prior() {
             assert!((w["rate_hz"][a].as_f64().unwrap() - [0., 0.118, -0.072][a]).abs() < 1e-8);
         }
     }
-    let binary = fs::read(root.join("gfrinZ/phases.bin")).unwrap();
-    assert_eq!(&binary[..4], b"gphi");
-    assert_eq!(binary.len(), 16 + 2 * (16 + 3 * 8));
-    assert!((f64::from_le_bytes(binary[40..48].try_into().unwrap()) + 2.6).abs() < 1e-6);
+    assert!(!root.join("frinZ/gfrinZ/results.jsonl").exists());
+    for (file, column, field) in [
+        ("solutions", "phase_rad", "phase_rad"),
+        ("solutions", "tau_s", "tau_s"),
+        ("solutions", "rate_hz", "rate_hz"),
+    ] {
+        let text =
+            fs::read_to_string(root.join(format!("frinZ/gfrinZ/A_B_C_2023318221320_{file}.tsv")))
+                .unwrap();
+        let mut lines = text.lines();
+        let index = lines
+            .next()
+            .unwrap()
+            .split('\t')
+            .position(|name| name == column)
+            .unwrap();
+        for window in &windows {
+            for id in 0..3 {
+                let row = lines.next().unwrap().split('\t').collect::<Vec<_>>();
+                assert_eq!(row[5].parse::<usize>().unwrap(), id);
+                let value = row[index].parse::<f64>().unwrap();
+                let expected = window[field][id].as_f64().unwrap();
+                assert!((value - expected).abs() <= expected.abs() * 1e-15);
+            }
+        }
+        assert!(lines.next().is_none());
+    }
     fs::write(root.join("prior.jsonl"), result).unwrap();
     let mut replay = args.to_vec();
     replay.extend(["--model", "prior.jsonl", "--reference", "1", "--no-search"]);
@@ -133,7 +156,7 @@ fn fits_native_cor_with_source_model_flags_reversed_header_and_prior() {
 }
 
 #[test]
-fn global_only_solves_two_station_phase_and_suppresses_binaries() {
+fn global_only_solves_two_station_phase_and_suppresses_auto_save() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     write_cor(&root.join("ab.cor"), 0, 1, |_, _| {
@@ -145,8 +168,21 @@ fn global_only_solves_two_station_phase_and_suppresses_binaries() {
         "{text}"
     );
     assert!(!root.join("gfrinZ").exists());
+    assert!(!root.join("frinZ").exists());
     let args = ["--cor", "0:1:ab.cor", "--length", "16"];
     let table = stdout(run(root, &args));
+    let saved = root.join("frinZ/gfrinZ");
+    assert!(!saved.join("results.txt").exists());
+    assert!(!saved.join("phases.tsv").exists());
+    for (file, count) in [("solutions", 4), ("baseline", 2), ("fit", 2)] {
+        assert!(!saved.join(format!("{file}.bin")).exists());
+        let data = fs::read_to_string(saved.join(format!("A_B_2023318221320_{file}.tsv"))).unwrap();
+        let mut rows = data.lines();
+        let header = rows.next().unwrap();
+        assert!(header.starts_with("t_idx\tutc\tunix_sec\tlength_s\treference\t"));
+        assert_eq!(rows.clone().count(), count);
+        assert!(rows.all(|row| row.split('\t').count() == header.split('\t').count()));
+    }
     assert_eq!(table.matches("Baseline (FFT)").count(), 2);
     for label in [
         "Amp [%]",
@@ -164,6 +200,21 @@ fn global_only_solves_two_station_phase_and_suppresses_binaries() {
     smooth.extend(["--smooth", "ma", "--dump-baseline"]);
     let table = stdout(run(root, &smooth));
     assert_eq!(table.matches("Smoothed antenna").count(), 2);
+    let mut quiet = smooth.clone();
+    quiet.extend([
+        "--no-stdout",
+        "--out-dir",
+        "custom",
+        "--smooth-output",
+        "both",
+    ]);
+    assert!(stdout(run(root, &quiet)).is_empty());
+    assert!(!root.join("custom/results.txt").exists());
+    let raw = fs::read_to_string(root.join("custom/A_B_2023318221320_solutions.tsv")).unwrap();
+    let smoothed =
+        fs::read_to_string(root.join("custom/A_B_2023318221320_solutions_smooth.tsv")).unwrap();
+    assert_eq!(raw.lines().next(), smoothed.lines().next());
+    assert_eq!(smoothed.lines().count(), 5);
     smooth.extend(["--output", "fit.jsonl"]);
     assert!(stdout(run(root, &smooth)).is_empty());
     let records = fs::read_to_string(root.join("fit.jsonl")).unwrap();
@@ -178,6 +229,44 @@ fn global_only_solves_two_station_phase_and_suppresses_binaries() {
             "{p}"
         );
     }
+}
+
+#[test]
+fn separate_scans_and_baselines_share_one_directory() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let saved = root.join("frinZ/gfrinZ");
+    for scan in ["2023262102100_x", "2023262102300_x"] {
+        let mut args = vec!["--cor".to_owned()];
+        for (a, b, pair) in [(0, 2, "A_C"), (0, 1, "A_B"), (1, 2, "B_C")] {
+            let name = format!("{pair}_{scan}.cor");
+            write_cor(&root.join(&name), a, b, |_, _| Complex64::new(1., 0.));
+            args.push(format!("{a}:{b}:{name}"));
+        }
+        stdout(run(
+            root,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+        for suffix in ["solutions", "fit"] {
+            assert!(saved.join(format!("A_B_C_{scan}_{suffix}.tsv")).is_file());
+        }
+        for pair in ["A_B", "A_C", "B_C"] {
+            let text =
+                fs::read_to_string(saved.join(format!("{pair}_{scan}_baseline.tsv"))).unwrap();
+            assert!(text.lines().count() > 1);
+            for row in text.lines().skip(1) {
+                assert_eq!(
+                    row.split('\t')
+                        .skip(7)
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join("_"),
+                    pair
+                );
+            }
+        }
+    }
+    assert_eq!(fs::read_dir(saved).unwrap().count(), 10);
 }
 
 #[test]

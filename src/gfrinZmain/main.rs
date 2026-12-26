@@ -12,11 +12,11 @@ use global_ls::{solve_antenna_phase, solve_antenna_tau_rate, BaselineSolve};
 mod example;
 
 // Reuse library modules from frinZmain
-use byteorder::LittleEndian;
 use frinZ::analysis::analyze_results;
 use frinZ::args::Args as FrinZArgs;
 use frinZ::bandpass::{apply_bandpass_correction, read_bandpass_file};
 use frinZ::fft::{process_fft, process_ifft};
+use frinZ::processing::frinz_output_dir;
 use frinZ::read::{read_sector_metadata, read_visibility_data};
 use frinZ::rfi::parse_rfi_ranges;
 use memmap2::Mmap;
@@ -138,7 +138,7 @@ impl CorEntry {
         );
         anyhow::ensure!(
             a.max(b) <= u16::MAX as usize,
-            "antenna IDs must fit in baselines.bin (u16)"
+            "antenna IDs must be in 0..=65535"
         );
         let file = File::open(path)?;
         let mmap = unsafe { Mmap::map(&file)? };
@@ -353,7 +353,10 @@ fn compute_uv_for_pair(
   --json または --output FILE.jsonl で1窓1行の JSONL。phase_rad [rad]、tau_s [s]、rate_hz [Hz] は局番号順です。
   global_fit の initial_mean_s3 と mean_s3 は初期・最終の S3 を重みの合計で割った値です。
   converged は数値計算の収束を示します。弱い信号では窓長や基準局を変えて安定性も確認してください。
-  バイナリは solutions.bin（遅延・レート）、phases.bin（位相）、baselines.bin（基線ピーク）です。
+  最初の .cor の親ディレクトリ内の frinZ/gfrinZ/ に列名付きTSVを保存します。再実行時は上書きします。
+  局名を局番号順に連結し、.cor の観測日時と帯域名を付けます。日時がなければ先頭セクタの UTC を使います。
+  全局の *_solutions.tsv は1窓1局、基線別の *_baseline.tsv と全局の *_fit.tsv は1窓1行です。
+  表や JSONL も保存する場合は --output を指定してください。
 
 --input の入力例（1行1基線）
   {"a":0,"b":1,"tau_s":1.2e-8,"rate_hz":-0.015,"phase_deg":30,"snr":15,"t_idx":0}
@@ -535,7 +538,7 @@ struct Cli {
     )]
     phase_kind: String,
 
-    /// 最初の1窓の基線ピークと局解を表で表示します。平滑化とバイナリ保存は行いません。
+    /// 最初の1窓の基線ピークと局解を表で表示します。平滑化と自動保存は行いません。
     #[arg(long, help_heading = "出力と診断", display_order = 29)]
     global_only: bool,
 
@@ -543,11 +546,11 @@ struct Cli {
     #[arg(long, default_value = "header", value_parser = ["header","off","triangle"], help_heading = "入力と基準局", display_order = 5)]
     auto_flip: String,
 
-    /// バイナリ保存先。既定は最初の .cor と同じディレクトリ内の gfrinZ/ です。
+    /// TSVの保存先。既定は最初の .cor の親ディレクトリ内の frinZ/gfrinZ/ です。
     #[arg(long, help_heading = "出力と診断", display_order = 33)]
     out_dir: Option<PathBuf>,
 
-    /// --cor の標準出力を抑制します。--output で指定したファイルには書き込みます。
+    /// --cor の標準出力を抑制します。計算結果のファイル保存は行います。
     #[arg(long, help_heading = "出力と診断", display_order = 34)]
     no_stdout: bool,
 
@@ -591,7 +594,7 @@ struct Cli {
     )]
     smooth_poly: usize,
 
-    /// --cor の平滑化時に smooth または both で solutions_smooth.bin を追加保存します。元の解は常に保存します。
+    /// --cor の平滑化時に smooth または both で *_solutions_smooth.tsv を追加保存します。元の解は常に保存します。
     #[arg(
         long,
         default_value = "raw",
@@ -1169,7 +1172,8 @@ fn main() -> anyhow::Result<()> {
     let mut pairs = BTreeSet::new();
     let mut ants_set = BTreeSet::new();
     let first = &entries[0];
-    let (_, ts) = read_sector_metadata(&mut io::Cursor::new(&first.mmap[..]), &first.header, 0)?;
+    let (scan_start, ts) =
+        read_sector_metadata(&mut io::Cursor::new(&first.mmap[..]), &first.header, 0)?;
     let obs_freq_hz = first.header.observing_frequency;
     for e in &entries {
         anyhow::ensure!(pairs.insert(e.key()), "duplicate baseline {}:{}", e.a, e.b);
@@ -1281,7 +1285,7 @@ fn main() -> anyhow::Result<()> {
     );
     anyhow::ensure!(
         num_ant <= u16::MAX as usize + 1,
-        "too many antennas for baselines.bin"
+        "at most 65536 antennas are supported"
     );
     let mut antenna_weights = vec![1.0; num_ant];
     for spec in &cli.antenna_weight {
@@ -1329,78 +1333,99 @@ fn main() -> anyhow::Result<()> {
             cli.reference, ants_set.len(), entries.len(), loop_count, length_sectors, ts);
     }
 
-    let mut out: Box<dyn Write> = if let Some(p) = cli.output.as_ref() {
-        Box::new(File::create(p)?)
+    let out_dir = cli.out_dir.clone().unwrap_or_else(|| {
+        frinz_output_dir(std::path::Path::new(&first.path), false).join("gfrinZ")
+    });
+    if !cli.global_only {
+        std::fs::create_dir_all(&out_dir)?;
+    }
+    let mut out: Box<dyn Write> = if let Some(path) = &cli.output {
+        Box::new(File::create(path)?)
+    } else if cli.no_stdout {
+        Box::new(io::sink())
     } else {
         Box::new(io::stdout())
     };
-
-    // バイナリ出力（solutions.bin, baselines.bin）準備
-    let out_dir = cli.out_dir.clone().unwrap_or_else(|| {
-        if !cli.cor.is_empty() {
-            let first_cor_path = cli.cor[0].splitn(3, ':').last().unwrap_or(".");
-            PathBuf::from(first_cor_path)
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("gfrinZ")
-        } else if let Some(input_path) = &cli.input {
-            input_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("gfrinZ")
-        } else {
-            PathBuf::from("gfrinZ_out") // Fallback
-        }
-    });
-    let binary = |name: &str| -> io::Result<Box<dyn Write>> {
+    let tsv = |name: &str, columns: &str| -> io::Result<Box<dyn Write>> {
         if cli.global_only {
             return Ok(Box::new(io::sink()));
         }
-        std::fs::create_dir_all(&out_dir)?;
-        Ok(Box::new(BufWriter::new(File::create(out_dir.join(name))?)))
+        let mut file = BufWriter::new(File::create(out_dir.join(name))?);
+        writeln!(file, "t_idx\tutc\tunix_sec\tlength_s\treference\t{columns}")?;
+        Ok(Box::new(file))
     };
-    let mut sol_f = binary("solutions.bin")?;
-    let mut bln_f = binary("baselines.bin")?;
-    let mut phase_f = binary("phases.bin")?;
-
-    // ヘッダ: magic(4), version(u32), num_windows(u32), num_ant(u32)
-    fn write_u32_le<W: Write>(w: &mut W, v: u32) -> io::Result<()> {
-        use byteorder::WriteBytesExt;
-        w.write_u32::<LittleEndian>(v)
-    }
-    fn write_i64_le<W: Write>(w: &mut W, v: i64) -> io::Result<()> {
-        use byteorder::WriteBytesExt;
-        w.write_i64::<LittleEndian>(v)
-    }
-    fn write_i32_le<W: Write>(w: &mut W, v: i32) -> io::Result<()> {
-        use byteorder::WriteBytesExt;
-        w.write_i32::<LittleEndian>(v)
-    }
-    fn write_f32_le<W: Write>(w: &mut W, v: f32) -> io::Result<()> {
-        use byteorder::WriteBytesExt;
-        w.write_f32::<LittleEndian>(v)
-    }
-    fn write_f64_le<W: Write>(w: &mut W, v: f64) -> io::Result<()> {
-        use byteorder::WriteBytesExt;
-        w.write_f64::<LittleEndian>(v)
-    }
-
-    // solutions.bin header
-    sol_f.write_all(b"gsol")?; // magic
-    write_u32_le(&mut sol_f, 1)?; // version
-    write_u32_le(&mut sol_f, loop_count as u32)?; // num_windows
-    write_u32_le(&mut sol_f, num_ant as u32)?; // num_ant
-
-    phase_f.write_all(b"gphi")?;
-    write_u32_le(&mut phase_f, 1)?;
-    write_u32_le(&mut phase_f, loop_count as u32)?;
-    write_u32_le(&mut phase_f, num_ant as u32)?;
-
-    // baselines.bin header
-    bln_f.write_all(b"gbln")?;
-    write_u32_le(&mut bln_f, 1)?; // version
-    write_u32_le(&mut bln_f, loop_count as u32)?; // num_windows
-    write_u32_le(&mut bln_f, entries.len() as u32)?; // num_baselines (一定と仮定)
+    // Use the scan identifier from ANT1_ANT2_YYYYDDDhhmmss_band.cor.
+    // Short input names such as AB.cor have no identifier, so use the first sector UTC.
+    let scan_id = |entry: &CorEntry| {
+        let stem = std::path::Path::new(&entry.path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let mut parts = stem.split('_');
+        while let Some(part) = parts.next() {
+            if part.len() == 13 && part.bytes().all(|b| b.is_ascii_digit()) {
+                return std::iter::once(part)
+                    .chain(parts)
+                    .collect::<Vec<_>>()
+                    .join("_");
+            }
+        }
+        scan_start.format("%Y%j%H%M%S").to_string()
+    };
+    let file_station = |id: usize| ant_names[&id].replace(['/', '\\', '\t', '\r', '\n'], "-");
+    let array = ants_set
+        .iter()
+        .map(|&id| file_station(id))
+        .collect::<Vec<_>>()
+        .join("_");
+    let scan = format!("{array}_{}", scan_id(first));
+    let baseline_files: Vec<_> = entries
+        .iter()
+        .map(|e| {
+            format!(
+                "{}_{}_{}_baseline.tsv",
+                file_station(e.a),
+                file_station(e.b),
+                scan_id(e)
+            )
+        })
+        .collect();
+    anyhow::ensure!(
+        baseline_files.iter().collect::<BTreeSet<_>>().len() == baseline_files.len(),
+        "duplicate baseline output filenames"
+    );
+    let solution_columns =
+        "antenna_id\tantenna\ttau_s\trate_hz\trate_s_per_s\tphase_rad\tphase_deg";
+    let mut sol_f = tsv(&format!("{scan}_solutions.tsv"), solution_columns)?;
+    let mut fit_f = tsv(
+        &format!("{scan}_fit.tsv"),
+        "samples\titerations\tconverged\tinitial_mean_s3\tmean_s3\tlast_step_rad",
+    )?;
+    let mut baseline_outputs = baseline_files.iter().map(|name| tsv(name, "a\tb\tname_a\tname_b\ttau_s\trate_hz\trate_s_per_s\tsnr\tamplitude_percent\tnoise_percent\tfringe_phase_deg\tphase_rad\tweight_tau\tweight_rate")).collect::<io::Result<Vec<_>>>()?;
+    let station_name = |id: usize| {
+        ant_names
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or("?")
+            .replace(['\t', '\r', '\n'], " ")
+    };
+    let write_solution = |file: &mut dyn Write,
+                          prefix: &str,
+                          tau: &[f64],
+                          rates: &[f64],
+                          phases: &[f64]|
+     -> io::Result<()> {
+        for (id, ((&delay, &rate), &phase)) in tau.iter().zip(rates).zip(phases).enumerate() {
+            writeln!(
+                file,
+                "{prefix}\t{id}\t{}\t{delay:e}\t{rate:e}\t{:e}\t{phase}\t{}",
+                station_name(id),
+                rate_to_ss(rate, obs_freq_hz),
+                phase.to_degrees()
+            )?;
+        }
+        Ok(())
+    };
 
     // 帯域重み用に参照帯域（最大帯域）を計算
     let bw_ref_mhz: f64 = entries
@@ -1649,7 +1674,7 @@ fn main() -> anyhow::Result<()> {
                 w_phase,
             });
 
-            // 常に基線レコードは収集（バイナリ出力のため）。JSONへの埋め込みは後段のフラグで制御
+            // 常に基線レコードは収集（TSV出力のため）。JSONへの埋め込みは後段のフラグで制御
             peaks.push(Peak {
                 a: e.a,
                 b: e.b,
@@ -1800,46 +1825,51 @@ fn main() -> anyhow::Result<()> {
             "converged": fit.converged, "initial_mean_s3": fit.initial_loss, "mean_s3": fit.loss,
         });
 
-        let utc = win_time.unwrap_or_else(chrono::Utc::now).to_rfc3339();
-        // バイナリ: solutions.bin へ書き込み（RAW）
-        let unix_sec = win_time.unwrap_or_else(chrono::Utc::now).timestamp();
-        write_i32_le(&mut sol_f, l1)?;
-        write_i64_le(&mut sol_f, unix_sec)?;
-        write_f32_le(&mut sol_f, (length_sectors as f32) * ts)?;
-        for v in &sol.tau_s {
-            write_f64_le(&mut sol_f, *v)?;
-        }
-        for v in &sol.rate_hz {
-            write_f64_le(&mut sol_f, *v)?;
-        }
-
-        write_i32_le(&mut phase_f, l1)?;
-        write_i64_le(&mut phase_f, unix_sec)?;
-        write_f32_le(&mut phase_f, length_sectors as f32 * ts)?;
-        for &phase in &phi_ant {
-            write_f64_le(&mut phase_f, phase)?;
-        }
-        // バイナリ: baselines.bin へ書き込み（a,b,tau,rate,snr,w_tau,w_rate）
-        for p in &peaks {
-            use byteorder::WriteBytesExt;
-            bln_f.write_u16::<LittleEndian>(p.a as u16)?;
-            bln_f.write_u16::<LittleEndian>(p.b as u16)?;
-            write_f64_le(&mut bln_f, p.tau_s)?;
-            write_f64_le(&mut bln_f, p.rate_hz)?;
-            write_f32_le(&mut bln_f, p.snr as f32)?;
-            write_f64_le(&mut bln_f, p.weight_tau)?;
-            write_f64_le(&mut bln_f, p.weight_rate)?;
+        let epoch = win_time.unwrap_or_else(chrono::Utc::now);
+        let utc = epoch.to_rfc3339();
+        let unix_sec = epoch.timestamp();
+        let len_s = length_sectors as f32 * ts;
+        if !cli.global_only {
+            let prefix = format!("{l1}\t{utc}\t{unix_sec}\t{len_s}\t{}", cli.reference);
+            write_solution(&mut *sol_f, &prefix, &sol.tau_s, &sol.rate_hz, &phi_ant)?;
+            writeln!(
+                fit_f,
+                "{prefix}\t{}\t{}\t{}\t{}\t{}\t{}",
+                fit.samples,
+                fit.iterations,
+                fit.converged,
+                fit.initial_loss,
+                fit.loss,
+                fit.last_step_rad
+            )?;
+            for (p, bln_f) in peaks.iter().zip(&mut baseline_outputs) {
+                writeln!(
+                    bln_f,
+                    "{prefix}\t{}\t{}\t{}\t{}\t{:e}\t{:e}\t{:e}\t{}\t{}\t{}\t{}\t{}\t{:e}\t{:e}",
+                    p.a,
+                    p.b,
+                    station_name(p.a),
+                    station_name(p.b),
+                    p.tau_s,
+                    p.rate_hz,
+                    p.rate_s_per_s,
+                    p.snr,
+                    p.amplitude_percent,
+                    p.noise_percent,
+                    p.fringe_phase_deg,
+                    p.phase_rad,
+                    p.weight_tau,
+                    p.weight_rate
+                )?;
+            }
         }
 
         // テキスト/JSON 出力: スムージング指定時は即時出力せずに蓄積
-        if cli.no_stdout && cli.output.is_none() && smooth_kind == SmoothKind::None {
-            continue;
-        }
         if table || smooth_kind != SmoothKind::None {
             let w = WinSol {
                 t_idx: l1,
                 unix_sec,
-                len_s: length_sectors as f32 * ts,
+                len_s,
                 phase: phi_ant,
                 diagnostics,
                 tau: sol.tau_s,
@@ -2690,8 +2720,10 @@ fn main() -> anyhow::Result<()> {
         }
     }
     sol_f.flush()?;
-    phase_f.flush()?;
-    bln_f.flush()?;
+    fit_f.flush()?;
+    for file in &mut baseline_outputs {
+        file.flush()?;
+    }
     // スムージングの適用と後処理（--cor モード）
     if smooth_kind != SmoothKind::None {
         // series を平滑化
@@ -2725,30 +2757,21 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        // バイナリ solutions_smooth.bin を必要に応じて出力
         let so = cli.smooth_output.to_lowercase();
         if so == "smooth" || so == "both" {
-            let sol_path_smooth = out_dir.join("solutions_smooth.bin");
-            let mut sf = BufWriter::new(File::create(&sol_path_smooth)?);
-            sf.write_all(b"gsol")?; // magic
-            write_u32_le(&mut sf, 1)?; // version
-            write_u32_le(&mut sf, win_n as u32)?; // num_windows
-            write_u32_le(&mut sf, ant_n as u32)?; // num_ant
-            for (i, w) in smoothed.iter().enumerate() {
-                write_i32_le(&mut sf, i as i32)?;
-                write_i64_le(&mut sf, w.unix_sec)?;
-                write_f32_le(&mut sf, w.len_s)?;
-                for v in &w.tau {
-                    write_f64_le(&mut sf, *v)?;
-                }
-                for v in &w.rate {
-                    write_f64_le(&mut sf, *v)?;
-                }
+            let mut sf = tsv(&format!("{scan}_solutions_smooth.tsv"), solution_columns)?;
+            for w in &smoothed {
+                let prefix = format!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    w.t_idx, w.utc, w.unix_sec, w.len_s, cli.reference
+                );
+                write_solution(&mut *sf, &prefix, &w.tau, &w.rate, &w.phase)?;
             }
+            sf.flush()?;
         }
 
         // テキスト出力（smoothed 値）
-        if !cli.no_stdout || cli.output.is_some() {
+        {
             if table {
                 for w in &smoothed {
                     w.write_table(&mut *out, &ant_names, cli.reference, obs_freq_hz, true)?;
@@ -2860,17 +2883,19 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        if !cli.no_stdout {
+        if table {
             let mas = |x: f64| x * (180.0 * 3600.0 * 1000.0) / std::f64::consts::PI;
-            println!(
+            writeln!(
+                out,
                 "#FIT double: dl={:.3} mas dm={:.3} mas a={:.3} cost={:.3}",
                 mas(best.1),
                 mas(best.2),
                 best.3,
                 best.0
-            );
+            )?;
         }
     }
 
+    out.flush()?;
     Ok(())
 }

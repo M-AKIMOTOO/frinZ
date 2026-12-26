@@ -13,7 +13,7 @@ gfrinZ   VLBI グローバル・フリンジフィッティング
 
   gfrinZ --cor 0:1:AB.cor 1:2:BC.cor --length 10 --global-only
 
---global-only は最初の窓の基線ピークと局解を表示し、バイナリを作成しません。
+--global-only は最初の窓の基線ピークと局解を表示し、自動保存を行いません。
 通常の --cor でも同じグローバル推定を行います。--length 0 は --skip 後の
 共通セクタ数を全て使います。--loop 0 は完全に収まる窓をすべて解析します。
 局番号は 0 からの連番を推奨します。--antennas を省くと最大局番号 + 1 です。
@@ -84,12 +84,29 @@ converged は反復の収束を示します。低S/Nでの検出の保証には�
 fringe_phase_deg などを baselines に保存します。diagnostics 内の cond と dof は
 独立ピークの局差行列に対する値です。--closure-top 5 で上位の三角形を表示します。
 
-保存先は --out-dir または最初の入力ファイルの親ディレクトリ内の gfrinZ/ です。
-solutions.bin は従来の遅延・レート、phases.bin は同じ局順の位相 [rad]、
-baselines.bin は比較用の基線ピークです。--no-stdout で標準出力を抑制します。
+最初の入力が data/AB.cor なら data/frinZ/gfrinZ/ に保存します。--out-dir で変更できます。
+自動保存は列名付きのタブ区切りテキストです。再実行時は上書きします。
+表や JSONL も保存する場合は --output を指定します。--global-only では自動保存を行いません。
+各行に窓番号 t_idx、UTC、UNIX秒、窓長、基準局を記録します。ヘッダーは各ファイルの先頭1行だけです。
+局名は局番号順、観測識別子は入力名の13桁の日時から末尾までです。日時がなければ先頭セクタの UTC を使います。
+A_B_C_2023262102100_x_solutions.tsv は1窓1局につき1行で、遅延 [s]、レート [Hz, s/s]、位相 [rad, deg] をまとめます。
+A_B_C_2023262102100_x_fit.tsv は1窓1行で、使用点数、反復回数、収束の有無、初期と最終の平均S3、最終ステップを記録します。
+A_B_2023262102100_x_baseline.tsv など基線ごとのファイルは遅延、レート、SNR、振幅・ノイズ [%]、FFTピーク位相 [deg]、
+遅延・レート補正後の平均位相 [rad] と重みを含みます。--no-stdout でも保存します。
 --smooth ma または --smooth sgolay は時間方向に遅延とレートを平滑化します。
 位相と global_fit は各窓の元の値です。--smooth-output both で平滑化後の
-solutions_smooth.bin も保存します。
+*_solutions_smooth.tsv も保存します。
+
+Python でアンテナ別の遅延を描く例
+
+  import pandas as pd
+  import matplotlib.pyplot as plt
+  from pathlib import Path
+  files = sorted(Path("data/frinZ/gfrinZ").glob("YAMAGU32_YAMAGU34_HITACH32_*_x_solutions.tsv"))
+  df = pd.concat([pd.read_csv(f, sep="\t", parse_dates=["utc"]) for f in files])
+  delay = df.pivot(index="utc", columns="antenna", values="tau_s")
+  (delay * 1e9).plot(ylabel="Delay [ns]", xlabel="UTC", marker=".")
+  plt.show()
 
 ■ 基線推定値しかない場合
 

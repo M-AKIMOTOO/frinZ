@@ -190,7 +190,7 @@ pub fn read_sector_metadata(
 }
 
 /// Use the first sector's start and end stamps for NICT's rate-bin conversion.
-pub(crate) fn fringe_sector_interval(
+pub fn fringe_sector_interval(
     bytes: &[u8],
     header: &CorHeader,
     first: usize,
@@ -221,7 +221,7 @@ pub(crate) fn sector_epochs<'a>(
 /// Read each sector's start time relative to the first sector of the file.
 /// Keep the seconds and nanoseconds separate until subtracting the epoch so
 /// sub-second precision is not lost when converting Unix timestamps to f64.
-pub(crate) fn read_sector_time_offsets(
+pub fn read_sector_time_offsets(
     bytes: &[u8],
     header: &CorHeader,
     first_sector: usize,

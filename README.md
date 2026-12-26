@@ -173,6 +173,122 @@ Useful public entry points are:
 - `frequency_spectrum`: return the complex cross-power spectrum with a MHz axis
 - `read_bandpass`: read frinZ NPZ or legacy BIN bandpass tables
 
+## Python ライブラリ
+
+Python 3.10 以降と Rust のビルド環境で、リポジトリのルートから `python3 -m pip install ./python` を実行します。
+`frinZrs` に Rust の解析処理と CLI が入っています。別途 `frinZ` コマンドをインストールする必要はありません。
+
+### まず1回探す
+
+```python
+import frinZrs as frinZ
+
+r = frinZ.search("data.cor", length=64)
+print(r)
+print(r.delay, r.rate, r.snr, r.amp, r.phase)
+print(r.stations, r.az, r.el, r.hgt)
+```
+
+`frinZ --input data.cor --length 64 --search peak` に対応します。
+`delay` は残差遅延 [sample]、`rate` は残差レート [Hz]、`amp` は振幅 [%]、`phase` は位相 [度] です。
+複素平面は `r.plane`、軸は `r.analysis.rate_range` と `r.analysis.delay_range` から取れます。
+
+### 読んで、補正して、もう一度探す
+
+```python
+raw = frinZ.read("data.cor", skip=10, length=64)
+print(frinZ.search())
+frinZ.timecorr(delay=0.01, rate=0.001)
+print(frinZ.search())
+freq_mhz, spec = frinZ.spectrum()
+frinZ.read(raw)  # 元に戻す
+```
+
+- `read()` は現在のデータを返します。`read`、`search`、`spectrum` にファイル名、.cor の bytes、または読み込み済みのデータを渡すと、それが次の解析対象になります。`skip` と `length` はセクター数です。
+- `raw.visibility` はセクター × チャンネルの complex64 配列です。`raw.times` はファイル先頭からの秒数で、欠測も反映します。旧版の `header(path)` と `visibility(path)` も使えます。
+- `timecorr` と `bandpass` は補正済みのコピーを返し、以後はそのコピーを使います。繰り返すと補正が累積します。1回だけ試す場合は `search(delay=0.01, rate=0.001)` と書けます。
+- `search(mode="group-delay")` で群遅延を求め、`r.analysis.group_delay.sigma_seconds` で標準誤差を確認できます。ほかに `"peak"`、`"deep"`、`"coherent"`、`"fringe"`、`None`（探索なし）が使えます。
+- `search(drange=(-10, 10), rrange=(-0.1, 0.1), rfi=[(12, 18), (30, 32)])` で遅延 [sample]、レート [Hz]、除外周波数 [MHz] を指定します。
+
+### 短時間変動を追う
+
+frinZrs 5.7.2 から、`search` に `loop` を指定すると各区間の測定値を NumPy 配列で取得できます。
+インストールまたは更新には `python3 -m pip install -U frinZrs` を使います。
+
+```python
+import frinZrs as frinZ
+
+raw = frinZ.read("data.cor")
+r = frinZ.search(length=16, loop=10, skip=8)  # frinZ.search(16, 10, 8) と同じ
+print(r.time, r.amp, r.phase, r.snr)
+print(r.obs_time, r.mjd, r.delay, r.rate, r.noise)
+print(r.stations)             # 列順はファイル内の第1局、第2局
+print(r.az, r.el, r.hgt)      # それぞれ (区間数, 2)
+print(r.ant1_el, r.ant2_el)   # 各局の仰角の時系列
+
+# 積分幅を変えて同じデータを再解析
+fine = frinZ.search(length=1, loop="all")
+```
+
+- 最初の例では、先頭の8セクターを飛ばし、16セクターずつ最大10区間を重複なく解析します。`read` に `length` を指定すると、その範囲内だけを解析します。
+- `r.time` はファイル先頭から各区間の開始までの秒数、`r.obs_time` は開始時刻（UTC）、`r.first_sector` はファイル内の先頭セクター番号（0始まり）です。記録の空白は時間軸に残ります。
+- `r.az` は天体の方位角 [度]、`r.el` は仰角 [度]、`r.hgt` はアンテナの WGS84 楕円体高 [m] です。固定局の高さは全区間で同じです。`r.mjd` は区間開始の修正ユリウス日です。
+- `r.ant1_az`、`r.ant1_el`、`r.ant1_hgt` は第1局の値です。第2局は `ant2_` を使います。単一区間の `search` と `spectrum` でも同じ名前が使え、両局をまとめた配列は形状 `(2,)` です。
+- `loop="all"` は収まる全区間を解析します。Rust CLI と同じく末尾の余りを除きますが、1区間にも満たない場合は残り全体を1区間とします。実際の区間数は `len(r)` です。
+- `loop` を指定した場合は `loop=1` でも時系列を返し、各区間のFFT平面は保持しません。`loop` を省略すれば従来の単一区間の結果と `.plane` が得られます。
+- 群遅延の推定が失敗した区間では `delay` と `rate` が `NaN` になります。`r.group_delay_error` で理由を確認できます。
+
+Matplotlib で振幅の時間変化を描く例です。
+
+```python
+import matplotlib.pyplot as plt
+
+plt.plot(fine.time, fine.amp, ".", markersize=2)
+plt.xlabel("Time from file start [s]")
+plt.ylabel("Amplitude [%]")
+plt.show()
+```
+
+### バンドパス校正
+
+```python
+frinZ.read("cal.cor")
+bp = frinZ.bptable(search=True, save="bp.npz")
+frinZ.read("target.cor")
+frinZ.bandpass()
+print(frinZ.search())
+```
+
+`bptable()` は現在のデータから複素校正表を作り、直近の表を記憶します。
+`search=True` でピークを探索してから表を作ります。`save` を省略するとファイルは作りません。
+`bandpass(bp)`、`bandpass("bp.npz")` でも表を選べます。
+CLI の `--bandpass` と同じ段階で校正を適用するには `frinZ.search("target.cor", bandpass=bp)` を使います。
+`frinZ.clear()` で現在のデータと校正表への参照を解除できます。
+
+### 既存コマンド、作図、ファイル出力
+
+```python
+# 以下は同じ処理です。いずれか1行を実行します。
+frinZ.run("frinZ --input data.cor --length 64 --search peak --plot --npz")
+frinZ.run("data.cor", length=64, search="peak", plot=True, npz=True)
+frinZ.plot("data.cor", length=64, search="peak", npz=True)
+```
+
+`run` はパッケージ内の Rust CLI を子プロセスで実行し、`subprocess.CompletedProcess` を返します。
+`capture_output=True` で表示内容を `.stdout` と `.stderr` に取得できます。
+引数はシェルを介さず渡すため、パイプやリダイレクトは使いません。
+複数値は `drange=(-10, 10)`、ハイフン付きのフラグは `noise_stat=True` のように指定します。
+
+`plot`、`noise_stat`、`stfft`、`inband`、`mkcor`、`uv`、`dynamic_spectrum`、`closure_phase`、`phase_reference`、`imaging`、`folding`、`maser`、`frmap` も同じ CLI を使います。
+これらは入力ファイルを読み直すため、メモリ上の補正は引き継ぎません。必要な補正や校正表は `frinZ.plot("data.cor", delay=0.01, rate=0.001, bandpass="bp.npz")` のように渡します。
+
+### Rust ライブラリ API を使う場合
+
+`read_cor`、`delay_search`、`delay_search_at_times`、`fringe_search`、`frequency_spectrum`、`LibraryOptions` などの低水準 API も利用できます。
+`delay_search` は Rust ライブラリの規約で行数を2のべき乗に拡張し、既定で5回反復します。
+CLI の測定値を再現するときは、実セクター数、記録時刻、CLI の既定反復回数を使う `search` を選んでください。
+インストール後のテストはルートから `python3 -m unittest discover -s python/tests -v` で実行できます。
+
 ## Usage
 
 ### Basic Syntax
@@ -315,6 +431,7 @@ variability; it is not a calibrated correction factor. Non-overlapping data
 bins may still share calibration errors.
 
 ### Analysis Options
+- `--noise-stat` でDelay–Rate平面の雑音分布を調べます。TSVとNPZには全セル（`all`）、ピークの行・列などを除いたセル（`off`）、さらに高振幅の裾を除いたセル（`clean`）の統計を保存します。6枚のPNGでは3標本と理論分布を重ねて比較できます。[集計方法とSIGMAGEMの実例](docs/noise-stat.md)を参照してください。
 
 #### Frequency Domain Analysis
 ```bash

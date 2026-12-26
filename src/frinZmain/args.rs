@@ -210,6 +210,12 @@ pub struct Args {
     #[arg(long)]
     pub output_plane: bool,
 
+    /// Measure noise on the native delay-rate plane for each integration.
+    #[arg(long, requires = "input", conflicts_with_all = ["frequency", "in_beam", "inband",
+        "imaging", "fringe_rate_map", "mkcor", "cor2bin", "raw_visibility", "uv",
+        "maser", "folding", "uptimeplot", "multi_sideband", "contamination", "header"])]
+    pub noise_stat: bool,
+
     /// Save the selected delay-rate or frequency-rate plane as a FITS image.
     #[arg(long)]
     pub fits: bool,
@@ -471,6 +477,14 @@ impl Args {
     }
 
     pub fn validate_runtime(&self) -> Result<(), String> {
+        if self.noise_stat
+            && self
+                .search
+                .iter()
+                .any(|m| matches!(m.as_str(), "acel" | "rate"))
+        {
+            return Err("--noise-stat requires a delay-rate plane for each integration".into());
+        }
         let maps =
             usize::from(self.imaging.is_some()) + usize::from(self.fringe_rate_map.is_some());
         if maps > 1 || (maps > 0 && (self.in_beam || self.contamination.is_some())) {
@@ -572,6 +586,7 @@ impl Default for Args {
             rfi_npz_mask: None,
             plot: false,
             output_plane: false,
+            noise_stat: false,
             fits: false,
             frequency: false,
             cor2bin: false,

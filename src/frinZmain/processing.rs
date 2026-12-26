@@ -85,11 +85,23 @@ fn write_spectrum_npz(
     fft_point: u32,
     pp: u32,
 ) -> Result<PathBuf, Box<dyn Error>> {
+    let npz_path = npz_sidecar_path(output_path, flag);
+    save_spectrum_npz(&npz_path, flag, results, fft_point, pp)?;
+    Ok(npz_path)
+}
+
+/// Write the CLI spectrum or bandpass product at a caller-specified path.
+pub fn save_spectrum_npz(
+    npz_path: &Path,
+    flag: &str,
+    results: &AnalysisResults,
+    fft_point: u32,
+    pp: u32,
+) -> Result<(), Box<dyn Error>> {
     let spectrum = results
         .freq_rate_spectrum
         .as_slice()
         .ok_or("freq_rate_spectrum is not contiguous")?;
-    let npz_path = npz_sidecar_path(output_path, flag);
     let mut npz = NamedNpz::new(NpyMeta::new(flag, fft_point, pp));
     if results.freq_range.len() == spectrum.len() {
         npz.add_f64_series(
@@ -114,8 +126,8 @@ fn write_spectrum_npz(
             .iter()
             .map(|value| safe_arg(value).to_degrees() as f64),
     );
-    npz.write(&npz_path)?;
-    Ok(npz_path)
+    npz.write(npz_path)?;
+    Ok(())
 }
 
 fn parse_scan_correct_file(path: &Path) -> Result<Vec<ScanCorrection>, Box<dyn Error>> {
@@ -649,6 +661,7 @@ pub fn process_cor_file(
         0.0
     };
     let mut first_output_basename: Option<String> = None;
+    let mut noise_header = true;
 
     for l1 in 0..loop_count {
         let requested_length = if args.cumulate != 0 {
@@ -1076,6 +1089,27 @@ pub fn process_cor_file(
         }
 
         analysis_results.length_f32 = physical_length as f32 * effective_integ_time;
+
+        if args.noise_stat && !suppress_output {
+            let dir = frinz_dir.join("noise").join("stat");
+            fs::create_dir_all(&dir)?;
+            let mode = primary_search_mode.unwrap_or("fixed");
+            let stem = format!(
+                "{basename_for_output}_pp{}_n{physical_length}_{mode}_noise",
+                first_sector()
+            );
+            crate::noise::write_scan(
+                &dir.join(format!("{stem}.tsv")),
+                &delay_rate_2d_data_comp,
+                &processing_header,
+                &analysis_results,
+                args,
+                current_obs_time,
+                first_sector(),
+                noise_header,
+            )?;
+            noise_header = false;
+        }
 
         // Plot grids may oversample the rate axis by zero-padding the row FFT.
         // Keep this second transform isolated from the native-resolution plane
@@ -1647,7 +1681,7 @@ pub fn process_cor_file(
                 }
                 let border = format!("#{}", "*".repeat(columns.len().saturating_sub(1)));
                 let header_str = format!("{border}\n{columns}\n{units}\n{border}");
-                if !suppress_output {
+                if !suppress_output && !args.noise_stat {
                     println!("{}", header_str);
                 }
                 if args.output {
@@ -1661,7 +1695,7 @@ pub fn process_cor_file(
                 }
                 first_delay_header = false;
             }
-            if !suppress_output {
+            if !suppress_output && !args.noise_stat {
                 println!("{}", delay_output_line);
             }
             if args.output {

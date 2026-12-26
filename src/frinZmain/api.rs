@@ -76,6 +76,7 @@ pub enum SearchMode {
     Coherent,
     /// Continuous full-band delay/rate fit with a formal uncertainty at the first row.
     GroupDelay,
+    Fringe,
 }
 
 impl SearchMode {
@@ -85,6 +86,7 @@ impl SearchMode {
             SearchMode::Deep => "deep",
             SearchMode::Coherent => "coherent",
             SearchMode::GroupDelay => "group-delay",
+            SearchMode::Fringe => "fringe",
         }
     }
 }
@@ -180,12 +182,63 @@ pub fn apply_delay_rate_correction(data: &mut CorData, correction: PhaseCorrecti
     );
 }
 
+/// Rotate a visibility buffer using one time per row, in seconds from the file epoch.
+pub fn correct_scan(
+    data: &mut CorData,
+    correction: PhaseCorrection,
+    times: &[f64],
+) -> Result<(), &'static str> {
+    let channels = (data.header.fft_point / 2).max(0) as usize;
+    if channels == 0
+        || times.len().checked_mul(channels) != Some(data.visibility.len())
+        || times.iter().any(|t| !t.is_finite())
+    {
+        return Err("expected one finite timestamp per physical visibility row");
+    }
+    apply_at_times(&mut data.visibility, &data.header, correction, times, 0.0);
+    Ok(())
+}
+
+fn apply_at_times(
+    visibility: &mut [C32],
+    header: &CorHeader,
+    correction: PhaseCorrection,
+    times: &[f64],
+    origin: f64,
+) {
+    let offset = f64::from(correction.start_time_offset_sec);
+    let shifted;
+    let epochs = if origin == 0.0 && offset == 0.0 {
+        times
+    } else {
+        shifted = times
+            .iter()
+            .map(|t| (t - origin) + offset)
+            .collect::<Vec<_>>();
+        &shifted
+    };
+    apply_phase_correction_in_place_at_times(
+        visibility,
+        (header.fft_point / 2) as usize,
+        correction.rate_hz,
+        correction.delay_samples,
+        correction.acceleration_hz_per_s,
+        correction.jerk_hz_per_s2,
+        correction.snap_hz_per_s3,
+        header.sampling_speed as u32,
+        header.fft_point as u32,
+        epochs,
+        header.observing_frequency,
+        0.0,
+    );
+}
+
 /// Run the standard delay/rate analysis. Set `options.search_mode` for `--search` equivalent.
 pub fn fringe_search(
     data: &CorData,
     options: &LibraryOptions,
 ) -> Result<FringeSearchOutput, Box<dyn Error>> {
-    run_delay_rate(data, options, options.search_mode, false, None)
+    run_delay_rate(data, options, options.search_mode, Grid::Delay, None)
 }
 
 /// Convenience wrapper for `--search peak` equivalent.
@@ -197,7 +250,7 @@ pub fn delay_search(
         data,
         options,
         options.search_mode.or(Some(SearchMode::Peak)),
-        false,
+        Grid::Delay,
         None,
     )
 }
@@ -214,7 +267,7 @@ pub fn delay_search_at_times(
         data,
         options,
         options.search_mode.or(Some(SearchMode::Peak)),
-        false,
+        Grid::Delay,
         Some(times),
     )
 }
@@ -224,7 +277,7 @@ pub fn frequency_spectrum(
     data: &CorData,
     options: &LibraryOptions,
 ) -> Result<FrequencySpectrum, Box<dyn Error>> {
-    let output = run_delay_rate(data, options, options.search_mode, true, None)?;
+    let output = run_delay_rate(data, options, options.search_mode, Grid::Frequency, None)?;
     Ok(FrequencySpectrum {
         header: output.header,
         obs_time: output.obs_time,
@@ -250,14 +303,41 @@ pub fn search_cor_bytes(
     delay_search_at_times(&data, options, &times)
 }
 
+enum Grid {
+    Delay,
+    Frequency,
+    Native { spectrum: bool },
+}
+
+/// Use physical rows, recorded sector epochs and native rate bins as in the CLI.
+/// Manual phase corrections are relative to the file epoch (times[0] can be nonzero).
+pub fn analyze_scan(
+    data: &CorData,
+    options: &LibraryOptions,
+    times: &[f64],
+    spectrum: bool,
+) -> Result<FringeSearchOutput, Box<dyn Error>> {
+    run_delay_rate(
+        data,
+        options,
+        options.search_mode,
+        Grid::Native { spectrum },
+        Some(times),
+    )
+}
+
 fn run_delay_rate(
     data: &CorData,
     options: &LibraryOptions,
     search_mode: Option<SearchMode>,
-    frequency_mode: bool,
+    grid: Grid,
     recorded_times: Option<&[f64]>,
 ) -> Result<FringeSearchOutput, Box<dyn Error>> {
-    let args = args_from_options(options, search_mode, frequency_mode);
+    let mut args = args_from_options(options, search_mode, matches!(grid, Grid::Frequency));
+    if let Grid::Native { spectrum } = grid {
+        args.rate_padding = 1;
+        args.spectrum = spectrum;
+    }
     let fft_point_half = (data.header.fft_point / 2).max(0) as usize;
     if fft_point_half == 0 {
         return Err("FFT point must be >= 2".into());
@@ -280,14 +360,16 @@ fn run_delay_rate(
             return Err("expected one finite timestamp per physical visibility row".into());
         }
     }
-    let padded_rows = rows
-        .checked_next_power_of_two()
-        .ok_or("too many visibility rows")?;
+    let padded_rows = match grid {
+        Grid::Native { .. } => rows,
+        _ => rows
+            .checked_next_power_of_two()
+            .ok_or("too many visibility rows")?,
+    };
     let current_length = i32::try_from(padded_rows)?;
     let physical_length = rows as i32;
 
-    // The public API returns a power-of-two rate axis. Only materialize an
-    // owned buffer when padding or a manual phase rotation actually needs it.
+    // Only materialize an owned buffer for padding or a manual rotation.
     let complex_vec = if rows == padded_rows && options.correction.is_zero() {
         Cow::Borrowed(data.visibility.as_slice())
     } else {
@@ -299,22 +381,12 @@ fn run_delay_rate(
         if !options.correction.is_zero() {
             let correction = options.correction;
             if let Some(times) = recorded_times {
-                let offset = f64::from(correction.start_time_offset_sec);
-                let epochs: Vec<_> = times.iter().map(|t| (t - times[0]) + offset).collect();
-                apply_phase_correction_in_place_at_times(
-                    &mut values,
-                    fft_point_half,
-                    correction.rate_hz,
-                    correction.delay_samples,
-                    correction.acceleration_hz_per_s,
-                    correction.jerk_hz_per_s2,
-                    correction.snap_hz_per_s3,
-                    data.header.sampling_speed as u32,
-                    data.header.fft_point as u32,
-                    &epochs,
-                    data.header.observing_frequency,
-                    0.0,
-                );
+                let origin = if matches!(grid, Grid::Native { .. }) {
+                    0.0
+                } else {
+                    times[0]
+                };
+                apply_at_times(&mut values, &data.header, correction, times, origin);
             } else {
                 correction.apply(&mut values, &data.header, data.effective_integ_time);
             }
@@ -326,9 +398,10 @@ fn run_delay_rate(
     let (mut analysis, freq_rate_plane, delay_rate_plane, _) = if let Some(mode) = search_mode {
         let search = match mode {
             SearchMode::Deep => search::run_deep_search_with_phase_times,
-            SearchMode::Peak | SearchMode::Coherent | SearchMode::GroupDelay => {
-                search::run_peak_search_with_phase_times
-            }
+            SearchMode::Peak
+            | SearchMode::Coherent
+            | SearchMode::GroupDelay
+            | SearchMode::Fringe => search::run_peak_search_with_phase_times,
         };
         let regular_times;
         let times = if let Some(times) = recorded_times {

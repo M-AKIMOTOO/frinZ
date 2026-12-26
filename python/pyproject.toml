@@ -1,0 +1,19 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "frinZrs"
+dynamic = ["version"]
+requires-python = ">=3.10,<3.14"
+readme = "PYPI.md"
+authors = [{name = "Masanori AKIMOTO", email = "masanori.akimoto.ac@gmail.com"}]
+license-files = ["licenses/LICENSE*"]
+keywords = ["VLBI", "radio astronomy", "fringe search"]
+dependencies = ["numpy>=1.23"]
+description = "Python bindings for frinZ VLBI fringe analysis"
+
+[tool.maturin]
+module-name = "frinZrs._native"
+# Local wheels use the same system font libraries as the frinZ executable.
+auditwheel = "skip"

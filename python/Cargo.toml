@@ -1,0 +1,21 @@
+[package]
+name = "frinz-python"
+version = "5.8.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+frinZ = { path = "..", default-features = false }
+numpy = "0.23"
+pyo3 = { version = "0.23", features = ["extension-module", "num-complex", "chrono"] }
+# Dependencies used by the shared CLI entry point.
+byteorder = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+num-complex = "0.4"

@@ -61,6 +61,7 @@ Basic:
   --output-plane            export the native complex FFT grid and its axes as TSV
   --output                  write fringe-search result tables to frinZ output dirs
   --npz                     also save compressed NumPy NPZ arrays for inspection
+  --noise-stat              delay-rate noise statistics per scan (TSV, NPY, NPZ and PNG)
 
 Correction/search windows:
   --delay-correct X         apply residual delay correction before analysis [sample]
@@ -197,7 +198,7 @@ fn validate_spike34m_arg(args: &Args) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn apply_runtime_defaults(args: &mut Args, iter_explicit: bool, rate_padding_explicit: bool) {
+pub(crate) fn apply_runtime_defaults(args: &mut Args, iter_explicit: bool, rate_padding_explicit: bool) {
     if !rate_padding_explicit {
         args.rate_padding = DEFAULT_RATE_PADDING;
     }
@@ -215,8 +216,7 @@ fn apply_runtime_defaults(args: &mut Args, iter_explicit: bool, rate_padding_exp
 }
 
 // --- Main Application Logic ---
-fn run() -> Result<(), Box<dyn Error>> {
-    let env_args: Vec<String> = std::env::args().collect();
+pub(crate) fn run(env_args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let short_help_requested =
         env_args.len() == 1 || env_args.iter().any(|arg| arg == "-h" || arg == "--help");
 
@@ -898,7 +898,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn main() {
-    if let Err(error) = run() {
+    if let Err(error) = run(std::env::args().collect()) {
         eprintln!("Error: {error}");
         exit(1);
     }

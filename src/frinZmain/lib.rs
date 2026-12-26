@@ -29,6 +29,8 @@ pub mod earth_rotation_imaging;
 pub mod mbcor;
 pub mod multisideband;
 pub mod norm_acf;
+#[path = "../noise.rs"]
+mod noise;
 pub mod npy_output;
 pub mod output;
 pub mod phsref;

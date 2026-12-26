@@ -182,7 +182,7 @@ impl NamedNpz {
         }
         output
     }
-    fn add_array<const ITEM_SIZE: usize>(
+    pub(crate) fn add_array<const ITEM_SIZE: usize>(
         &mut self,
         name: &str,
         descr: &str,
@@ -405,7 +405,7 @@ fn write_complex_nd(
     output.write(path)
 }
 
-fn make_npy(descr: &str, shape: &[usize], payload: &[u8]) -> Vec<u8> {
+pub(crate) fn make_npy(descr: &str, shape: &[usize], payload: &[u8]) -> Vec<u8> {
     let shape_descr = tuple_descr(shape);
     let mut header = format!(
         "{{\x27descr\x27: \x27{descr}\x27, \x27fortran_order\x27: False, \x27shape\x27: {shape_descr}, }}"

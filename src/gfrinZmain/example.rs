@@ -71,12 +71,17 @@ rate_hz[]、任意で phase_rad[] と窓番号 t_idx を指定します。窓の
 
 ■ 出力と確認
 
-既定は1窓1行の JSONL です。--pretty は表、--plain は1行の簡易表示です。
+--cor では各窓の基線ピークと局解を表で表示します。--pretty で詳細診断を追加します。
+基線の Amp と Noise は相関振幅とノイズレベル [%]、Phase はFFTピーク位相 [deg] です。
+局の Delay [ns]、Rate [Hz, s/s]、Phase [deg] は基準局に対する推定値です。
+--plain は簡易表示、--json または --output FILE.jsonl は1窓1行の JSONL です。
+--input は従来どおり JSONL が既定です。
 global_fit の paths は各局のFFTに合成した経路数、samples は使用した観測点数、
 initial_mean_s3 と mean_s3 は初期と最終の S3 を重みの合計で割った値です。
 converged は反復の収束を示します。低S/Nでの検出の保証にはなりません。
 窓長や探索範囲を変えて局解の安定性や基線のクロージャーも確認してください。
---dump-baseline で独立ピークを併記できます。diagnostics 内の cond と dof は
+--json --dump-baseline で基線ごとの snr、amplitude_percent、noise_percent、
+fringe_phase_deg などを baselines に保存します。diagnostics 内の cond と dof は
 独立ピークの局差行列に対する値です。--closure-top 5 で上位の三角形を表示します。
 
 保存先は --out-dir または最初の入力ファイルの親ディレクトリ内の gfrinZ/ です。

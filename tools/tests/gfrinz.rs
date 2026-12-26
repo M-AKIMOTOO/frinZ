@@ -97,6 +97,7 @@ fn fits_native_cor_with_source_model_flags_reversed_header_and_prior() {
         "-12",
         "12",
         "--dump-baseline",
+        "--json",
     ];
     let result = stdout(run(root, &args));
     let windows: Vec<Value> = result
@@ -144,6 +145,39 @@ fn global_only_solves_two_station_phase_and_suppresses_binaries() {
         "{text}"
     );
     assert!(!root.join("gfrinZ").exists());
+    let args = ["--cor", "0:1:ab.cor", "--length", "16"];
+    let table = stdout(run(root, &args));
+    assert_eq!(table.matches("Baseline (FFT)").count(), 2);
+    for label in [
+        "Amp [%]",
+        "Noise [%]",
+        "SNR",
+        "Phase [deg]",
+        "Delay [ns]",
+        "Rate [s/s]",
+        "(ref)",
+        "-60.000",
+    ] {
+        assert!(table.contains(label), "{table}");
+    }
+    let mut smooth = args.to_vec();
+    smooth.extend(["--smooth", "ma", "--dump-baseline"]);
+    let table = stdout(run(root, &smooth));
+    assert_eq!(table.matches("Smoothed antenna").count(), 2);
+    smooth.extend(["--output", "fit.jsonl"]);
+    assert!(stdout(run(root, &smooth)).is_empty());
+    let records = fs::read_to_string(root.join("fit.jsonl")).unwrap();
+    assert_eq!(records.lines().count(), 2);
+    for line in records.lines() {
+        let w: Value = serde_json::from_str(line).unwrap();
+        let p = &w["baselines"][0];
+        assert!(p["amplitude_percent"].as_f64().unwrap() > 0.);
+        assert!(p["noise_percent"].as_f64().unwrap() >= 0.);
+        assert!(
+            (p["fringe_phase_deg"].as_f64().unwrap() - 60.).abs() < 0.01,
+            "{p}"
+        );
+    }
 }
 
 #[test]

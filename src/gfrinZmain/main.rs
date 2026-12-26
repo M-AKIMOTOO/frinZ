@@ -348,7 +348,9 @@ fn compute_uv_for_pair(
   ψ(t,f) = phase_rad + 2π (rate_hz × t + tau_s × f)
 
 --cor の出力
-  既定は1窓1行の JSONL。phase_rad [rad]、tau_s [s]、rate_hz [Hz] は局番号順です。
+  既定は窓ごとの基線ピークと局解の表。Amp と Noise は相関係数の百分率、Phase は度です。
+  基線は補正後のFFTピーク、局解は基準局に対する値です。--model 使用時は局解に事前値を加算します。
+  --json または --output FILE.jsonl で1窓1行の JSONL。phase_rad [rad]、tau_s [s]、rate_hz [Hz] は局番号順です。
   global_fit の initial_mean_s3 と mean_s3 は初期・最終の S3 を重みの合計で割った値です。
   converged は数値計算の収束を示します。弱い信号では窓長や基準局を変えて安定性も確認してください。
   バイナリは solutions.bin（遅延・レート）、phases.bin（位相）、baselines.bin（基線ピーク）です。
@@ -479,7 +481,7 @@ struct Cli {
     #[arg(long, num_args = 1.., value_name = "PAIR:FILE", help_heading = "モデル・補正・重み（--cor）", display_order = 20)]
     bandpass_bl: Vec<String>,
 
-    /// 平滑化前の JSONL または表に、比較用の独立基線ピークとSNRを追加します。
+    /// JSONL に基線ピーク（遅延・レート・SNR・相関振幅・ノイズ・位相）を追加します。表には常に表示します。
     #[arg(long, help_heading = "出力と診断", display_order = 30)]
     dump_baseline: bool,
 
@@ -516,7 +518,11 @@ struct Cli {
     #[arg(long, help_heading = "出力と診断", display_order = 28)]
     plain: bool,
 
-    /// 局解を表形式で表示します。--plain より優先します。
+    /// 1窓1行の JSONL を出力します。--input の既定形式です。
+    #[arg(long, visible_alias="jsonl", conflicts_with_all=["plain","pretty","global_only"], help_heading="出力と診断")]
+    json: bool,
+
+    /// 表にクロージャーなどの詳細診断を追加します。--input では局解を表で表示します。
     #[arg(long, help_heading = "出力と診断", display_order = 27)]
     pretty: bool,
 
@@ -692,6 +698,117 @@ fn phase_from(rec_rad: Option<f64>, rec_deg: Option<f64>) -> Option<f64> {
     None
 }
 
+#[derive(Serialize)]
+struct Peak {
+    a: usize,
+    b: usize,
+    tau_s: f64,
+    rate_hz: f64,
+    rate_s_per_s: f64,
+    snr: f64,
+    amplitude_percent: f64,
+    noise_percent: f64,
+    fringe_phase_deg: f64,
+    // Derotated phase and legacy --phase-kind field.
+    phase_rad: f64,
+    phase_deg_peak: f64,
+    weight_tau: f64,
+    weight_rate: f64,
+}
+
+struct WinSol {
+    t_idx: i32,
+    unix_sec: i64,
+    len_s: f32,
+    utc: String,
+    tau: Vec<f64>,
+    rate: Vec<f64>,
+    phase: Vec<f64>,
+    diagnostics: serde_json::Value,
+    peaks: Vec<Peak>,
+}
+
+impl WinSol {
+    fn write_table(
+        &self,
+        out: &mut dyn Write,
+        names: &BTreeMap<usize, String>,
+        reference: usize,
+        freq: f64,
+        smoothed: bool,
+    ) -> io::Result<()> {
+        let name = |a: usize| names.get(&a).map(String::as_str).unwrap_or("?");
+        writeln!(
+            out,
+            "Window {}   {}   {:.3} s   {:.6} GHz   Ref {} ({})",
+            self.t_idx,
+            self.utc,
+            self.len_s,
+            freq / 1e9,
+            reference,
+            name(reference)
+        )?;
+        writeln!(
+            out,
+            "{:<6} {:<21} {:>10} {:>11} {:>11} {:>12} {:>12} {:>12}",
+            "Pair",
+            "Baseline (FFT)",
+            "SNR",
+            "Amp [%]",
+            "Noise [%]",
+            "Phase [deg]",
+            "Delay [ns]",
+            "Rate [Hz]"
+        )?;
+        for p in &self.peaks {
+            writeln!(
+                out,
+                "{:<6} {:<21} {:>10.2} {:>11.5e} {:>11.5e} {:>12.3} {:>12.5} {:>12.6}",
+                format!("{}-{}", p.a, p.b),
+                format!("{}-{}", name(p.a), name(p.b)),
+                p.snr,
+                p.amplitude_percent,
+                p.noise_percent,
+                p.fringe_phase_deg,
+                p.tau_s * 1e9,
+                p.rate_hz
+            )?;
+        }
+        let d = &self.diagnostics;
+        writeln!(
+            out,
+            "\nGlobal FFT + S3   samples={}  steps={}  converged={}  mean S3={:.4e} -> {:.4e}",
+            d["samples"],
+            d["iterations"],
+            d["converged"],
+            d["initial_mean_s3"].as_f64().unwrap_or(f64::NAN),
+            d["mean_s3"].as_f64().unwrap_or(f64::NAN)
+        )?;
+        if smoothed {
+            writeln!(out, "Smoothed antenna delays and rates only")?;
+        }
+        writeln!(
+            out,
+            "{:<6} {:<21} {:>17} {:>15} {:>17} {:>13}",
+            "ID", "Antenna", "Delay [ns]", "Rate [Hz]", "Rate [s/s]", "Phase [deg]"
+        )?;
+        for (a, &phase) in self.phase.iter().enumerate() {
+            let mark = if a == reference { " (ref)" } else { "" };
+            writeln!(
+                out,
+                "{:<6} {:<21} {:>17.9} {:>15.9} {:>17.9e} {:>13.4}",
+                a,
+                format!("{}{mark}", name(a)),
+                self.tau[a] * 1e9,
+                self.rate[a],
+                rate_to_ss(self.rate[a], freq),
+                phase.to_degrees()
+            )?;
+        }
+        writeln!(out)
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
@@ -700,6 +817,13 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let json_file = cli
+        .output
+        .as_ref()
+        .and_then(|p| p.extension())
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("jsonl") || s.eq_ignore_ascii_case("json"));
+    let table = cli.global_only || cli.pretty || !(cli.json || cli.plain || json_file);
     let search_enabled = !cli.no_search;
 
     // Mode 1: Aggregator from JSONL (--input)
@@ -1200,7 +1324,7 @@ fn main() -> anyhow::Result<()> {
         .map(read_bandpass_file)
         .transpose()?;
 
-    if !cli.no_stdout {
+    if !table && !cli.no_stdout {
         eprintln!("# global FFT + S3: ref={} antennas={} baselines={} windows={} sectors/window={} interval={}s",
             cli.reference, ants_set.len(), entries.len(), loop_count, length_sectors, ts);
     }
@@ -1295,7 +1419,7 @@ fn main() -> anyhow::Result<()> {
     let mut fit_uv_20: Vec<(f64, f64)> = Vec::new();
 
     // print antenna mapping once
-    if !cli.no_stdout {
+    if !table && !cli.no_stdout {
         let mapping = ant_names
             .iter()
             .map(|(k, v)| format!("{}={}", k, v))
@@ -1305,17 +1429,6 @@ fn main() -> anyhow::Result<()> {
     }
 
     // スムージング関連（--corモードのみ）
-    #[derive(Clone)]
-    struct WinSol {
-        t_idx: i32,
-        unix_sec: i64,
-        len_s: f32,
-        tau: Vec<f64>,
-        rate: Vec<f64>,
-        phase: Vec<f64>,
-        diagnostics: serde_json::Value,
-        utc: String,
-    }
     let smooth_kind = if cli.global_only {
         SmoothKind::None
     } else {
@@ -1391,7 +1504,7 @@ fn main() -> anyhow::Result<()> {
         let mut solves: Vec<BaselineSolve> = Vec::new();
         let mut win_time: Option<chrono::DateTime<chrono::Utc>> = None;
         // 収集用: 基線ごとの中間結果
-        let mut baselines_json: Vec<serde_json::Value> = Vec::new();
+        let mut peaks = Vec::with_capacity(entries.len());
 
         let mut sign_flips: Vec<(usize, usize)> = Vec::new();
         for e in &entries {
@@ -1537,18 +1650,25 @@ fn main() -> anyhow::Result<()> {
             });
 
             // 常に基線レコードは収集（バイナリ出力のため）。JSONへの埋め込みは後段のフラグで制御
-            baselines_json.push(serde_json::json!({
-                "a": e.a,
-                "b": e.b,
-                "tau_s": tau_s,
-                "rate_hz": rate_hz,
-                "rate_s_per_s": rate_to_ss(rate_hz, obs_freq_hz),
-                "snr": snr,
-                "phase_rad": phase_rad,
-                "weight_tau": w_tau,
-                "weight_rate": w_rate,
-                "phase_deg_peak": if phase_use_freq { analysis.freq_phase as f64 } else { analysis.delay_phase as f64 },
-            }));
+            peaks.push(Peak {
+                a: e.a,
+                b: e.b,
+                tau_s,
+                rate_hz,
+                rate_s_per_s: rate_to_ss(rate_hz, obs_freq_hz),
+                snr,
+                phase_rad,
+                weight_tau: w_tau,
+                weight_rate: w_rate,
+                phase_deg_peak: if phase_use_freq {
+                    analysis.freq_phase as f64
+                } else {
+                    analysis.delay_phase as f64
+                },
+                fringe_phase_deg: analysis.delay_phase as f64,
+                amplitude_percent: analysis.delay_max_amp as f64 * 100.,
+                noise_percent: analysis.delay_noise as f64 * 100.,
+            });
         }
 
         // Optional robust baseline diagnostics can downweight suspect
@@ -1700,67 +1820,44 @@ fn main() -> anyhow::Result<()> {
             write_f64_le(&mut phase_f, phase)?;
         }
         // バイナリ: baselines.bin へ書き込み（a,b,tau,rate,snr,w_tau,w_rate）
-        for bj in &baselines_json {
-            let a = bj["a"].as_u64().unwrap_or(0) as u16;
-            let b = bj["b"].as_u64().unwrap_or(0) as u16;
-            let tau = bj["tau_s"].as_f64().unwrap_or(0.0);
-            let rate = bj["rate_hz"].as_f64().unwrap_or(0.0);
-            let snr = bj["snr"].as_f64().unwrap_or(0.0) as f32;
-            let wt = bj.get("weight_tau").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            let wr = bj
-                .get("weight_rate")
-                .and_then(|x| x.as_f64())
-                .unwrap_or(0.0);
+        for p in &peaks {
             use byteorder::WriteBytesExt;
-            bln_f.write_u16::<LittleEndian>(a)?;
-            bln_f.write_u16::<LittleEndian>(b)?;
-            write_f64_le(&mut bln_f, tau)?;
-            write_f64_le(&mut bln_f, rate)?;
-            write_f32_le(&mut bln_f, snr)?;
-            write_f64_le(&mut bln_f, wt)?;
-            write_f64_le(&mut bln_f, wr)?;
+            bln_f.write_u16::<LittleEndian>(p.a as u16)?;
+            bln_f.write_u16::<LittleEndian>(p.b as u16)?;
+            write_f64_le(&mut bln_f, p.tau_s)?;
+            write_f64_le(&mut bln_f, p.rate_hz)?;
+            write_f32_le(&mut bln_f, p.snr as f32)?;
+            write_f64_le(&mut bln_f, p.weight_tau)?;
+            write_f64_le(&mut bln_f, p.weight_rate)?;
         }
 
         // テキスト/JSON 出力: スムージング指定時は即時出力せずに蓄積
-        if smooth_kind != SmoothKind::None {
-            win_solutions.push(WinSol {
+        if cli.no_stdout && cli.output.is_none() && smooth_kind == SmoothKind::None {
+            continue;
+        }
+        if table || smooth_kind != SmoothKind::None {
+            let w = WinSol {
                 t_idx: l1,
                 unix_sec,
-                len_s: (length_sectors as f32) * ts,
+                len_s: length_sectors as f32 * ts,
                 phase: phi_ant,
                 diagnostics,
-                tau: sol.tau_s.clone(),
-                rate: sol.rate_hz.clone(),
-                utc: utc.clone(),
-            });
-            continue;
-        }
-        if cli.no_stdout && cli.output.is_none() {
-            continue;
-        }
-        if cli.pretty || cli.global_only {
-            writeln!(
-                out,
-                "Global FFT + S3: samples={} steps={} converged={} mean S3={:.8e} -> {:.8e}",
-                fit.samples, fit.iterations, fit.converged, fit.initial_loss, fit.loss
-            )?;
-            if cli.global_only || cli.dump_baseline {
-                writeln!(
-                    out,
-                    "Baseline peaks: a-b   tau [s]    rate [Hz]    phase [deg]    SNR"
-                )?;
-                for (bl, bj) in solves.iter().zip(&baselines_json) {
-                    writeln!(
-                        out,
-                        "{}-{}  {:.8e} {:.8e} {:.3} {:.2}",
-                        bl.a,
-                        bl.b,
-                        bl.tau_s,
-                        bl.rate_hz,
-                        bl.phase_rad.to_degrees(),
-                        bj["snr"].as_f64().unwrap_or_default()
-                    )?;
-                }
+                tau: sol.tau_s,
+                rate: sol.rate_hz,
+                utc,
+                peaks,
+            };
+            if smooth_kind != SmoothKind::None {
+                win_solutions.push(w);
+                continue;
+            }
+            w.write_table(&mut *out, &ant_names, cli.reference, obs_freq_hz, false)?;
+            if !cli.pretty
+                && cli.closure_top == 0
+                && cli.redundant_fixed.is_empty()
+                && !cli.fit_model.eq_ignore_ascii_case("double")
+            {
+                continue;
             }
             // Build diagnostics
             // Connectivity from solves (final weights)
@@ -1862,31 +1959,6 @@ fn main() -> anyhow::Result<()> {
             let rmse_tau_s = rmse(&r_tau_s);
             let rmse_rate_ss = rmse(&r_rate_ss);
 
-            // Print pretty block
-            writeln!(
-                out,
-                "t_idx={} utc={} len_s={:.3}",
-                l1,
-                utc,
-                (length_sectors as f32) * ts
-            )?;
-            if obs_freq_hz > 0.0 {
-                writeln!(out, "observing_frequency={:.6} Hz (rate=s/s)", obs_freq_hz)?;
-            }
-            // Antenna mapping
-            let mut names_line = String::new();
-            let mut keys: Vec<usize> = ant_names.keys().cloned().collect();
-            keys.sort_unstable();
-            for k in keys {
-                let name = ant_names.get(&k).unwrap();
-                names_line.push_str(&format!(
-                    " {}={}{}",
-                    k,
-                    name,
-                    if k == cli.reference { "(ref)" } else { "" }
-                ));
-            }
-            writeln!(out, "Antennas:{}", names_line)?;
             // Connected/condition diagnostics
             // (already printed above; avoid duplicate)
             writeln!(
@@ -2171,32 +2243,6 @@ fn main() -> anyhow::Result<()> {
                         fit_uv_20.push((u20, v20));
                     }
                 }
-            }
-            // NOTE: Single-window ad-hoc double fit removed; use time-series fit in upcoming --fit-model.
-            writeln!(
-                out,
-                "idx  name                tau [s]         rate [Hz]       rate [s/s]       phase [deg]"
-            )?;
-            writeln!(
-                out,
-                "---- ------------------- --------------- --------------- --------------- ---------------"
-            )?;
-            for (ant, &phase) in phi_ant.iter().enumerate().take(num_ant) {
-                let name = ant_names
-                    .get(&ant)
-                    .cloned()
-                    .unwrap_or_else(|| "?".to_string());
-                let mark = if ant == cli.reference { " (ref)" } else { "" };
-                writeln!(
-                    out,
-                    "{:<4}{:<19}{:>15.6e} {:>15.6e} {:>15.6e} {:>15.3}",
-                    ant,
-                    format!("{}{}", name, mark),
-                    sol.tau_s[ant],
-                    sol.rate_hz[ant],
-                    rate_to_ss(sol.rate_hz[ant], obs_freq_hz),
-                    phase.to_degrees()
-                )?;
             }
         } else if cli.plain {
             let tau_str = sol
@@ -2635,10 +2681,7 @@ fn main() -> anyhow::Result<()> {
             }
             if cli.dump_baseline {
                 if let Some(map) = obj.as_object_mut() {
-                    map.insert(
-                        "baselines".to_string(),
-                        serde_json::Value::Array(baselines_json),
-                    );
+                    map.insert("baselines".to_string(), serde_json::json!(peaks));
                 }
             }
             if !cli.pretty {
@@ -2662,10 +2705,10 @@ fn main() -> anyhow::Result<()> {
         let poly = cli.smooth_poly.max(0);
 
         // 平滑化を適用
-        let mut smoothed: Vec<WinSol> = win_solutions.clone();
+        let mut smoothed = win_solutions;
         for ant in 0..ant_n {
-            let tau_series: Vec<f64> = win_solutions.iter().map(|w| w.tau[ant]).collect();
-            let rate_series: Vec<f64> = win_solutions.iter().map(|w| w.rate[ant]).collect();
+            let tau_series: Vec<f64> = smoothed.iter().map(|w| w.tau[ant]).collect();
+            let rate_series: Vec<f64> = smoothed.iter().map(|w| w.rate[ant]).collect();
             let tau_s = match smooth_kind {
                 SmoothKind::MA => smooth_ma(&tau_series, wlen),
                 SmoothKind::SG => smooth_sg(&tau_series, wlen, poly),
@@ -2706,44 +2749,9 @@ fn main() -> anyhow::Result<()> {
 
         // テキスト出力（smoothed 値）
         if !cli.no_stdout || cli.output.is_some() {
-            if cli.pretty {
-                // Antenna mapping once
-                let mapping = ant_names
-                    .iter()
-                    .map(|(k, v)| format!("{}={}", k, v))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                eprintln!("# Antennas: {}", mapping);
-                for w in smoothed.iter() {
-                    writeln!(
-                        out,
-                        "t_idx={} utc={} len_s={:.3} (smoothed)",
-                        w.t_idx, w.utc, w.len_s
-                    )?;
-                    writeln!(
-                        out,
-                        "idx  name                tau [s]         rate [s/s]        phase [deg]"
-                    )?;
-                    writeln!(
-                        out,
-                        "---- ------------------- --------------- ---------------"
-                    )?;
-                    for ant in 0..ant_n {
-                        let name = ant_names
-                            .get(&{ ant })
-                            .cloned()
-                            .unwrap_or_else(|| "?".to_string());
-                        let mark = if ant == cli.reference { " (ref)" } else { "" };
-                        writeln!(
-                            out,
-                            "{:<4}{:<19}{:>15.6e} {:>15.6e} {:>15.3}",
-                            ant,
-                            format!("{}{}", name, mark),
-                            w.tau[ant],
-                            rate_to_ss(w.rate[ant], obs_freq_hz),
-                            w.phase[ant].to_degrees()
-                        )?;
-                    }
+            if table {
+                for w in &smoothed {
+                    w.write_table(&mut *out, &ant_names, cli.reference, obs_freq_hz, true)?;
                 }
             } else if cli.plain {
                 for w in &smoothed {
@@ -2788,23 +2796,24 @@ fn main() -> anyhow::Result<()> {
                             })
                         })
                         .collect();
-                    write_json_line(
-                        &mut *out,
-                        &serde_json::json!({
-                            "t_idx": w.t_idx,
-                            "utc": w.utc,
-                            "tau_s": w.tau,
-                            "phase_rad": w.phase,
-                            "global_fit": w.diagnostics,
-                            "rate_s_per_s": rate_ss,
-                            "rate_hz": w.rate,
-                            "observing_frequency_hz": obs_freq_hz,
-                            "win_len_s": w.len_s,
-                            "reference": cli.reference,
-                            "antennas": antennas_json,
-                            "smoothed": true
-                        }),
-                    )?;
+                    let mut record = serde_json::json!({
+                        "t_idx": w.t_idx,
+                        "utc": w.utc,
+                        "tau_s": w.tau,
+                        "phase_rad": w.phase,
+                        "global_fit": w.diagnostics,
+                        "rate_s_per_s": rate_ss,
+                        "rate_hz": w.rate,
+                        "observing_frequency_hz": obs_freq_hz,
+                        "win_len_s": w.len_s,
+                        "reference": cli.reference,
+                        "antennas": antennas_json,
+                        "smoothed": true
+                    });
+                    if cli.dump_baseline {
+                        record["baselines"] = serde_json::json!(w.peaks);
+                    }
+                    write_json_line(&mut *out, &record)?;
                 }
             }
         }

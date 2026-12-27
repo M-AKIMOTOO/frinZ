@@ -24,7 +24,8 @@
                                      振幅と SNR は frinZ の出力規約に従う。
   --frequency                        周波数ドメイン処理（未指定は時間ドメイン）
   --plot                             描画用のリサンプリングを使ったグラフ出力（--freq 併用で周波数面）
-                                     --rate-padding で描画のレート格子を指定（既定8）。
+                                     描画用FFTは実データ行数を2の冪乗に切り上げ、
+                                     --rate-padding 倍する（既定8、1でも切り上げる）。
   --output-plane                     測定に使った複素FFT格子を1セル1行のTSVで出力。--plot は任意。
                                      delay-rate は rate_hz / delay_sample / real / imag。
                                      --freq 併用時は rate_hz / frequency_offset_mhz / frequency_hz / real / imag。

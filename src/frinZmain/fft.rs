@@ -93,13 +93,43 @@ impl RowPhase {
     }
 }
 
+/// Round only the display grid. The signal and its normalization keep the
+/// original integration length, including when the plot multiplier is one.
+#[derive(Clone, Copy)]
+pub enum RatePadding {
+    Native(u32),
+    Plot(u32),
+}
+
+impl From<u32> for RatePadding {
+    fn from(factor: u32) -> Self {
+        Self::Native(factor)
+    }
+}
+
+impl RatePadding {
+    fn fft_len(self, rows: usize) -> usize {
+        let rows = rows.max(1);
+        let (base, factor) = match self {
+            Self::Native(factor) => (rows, factor),
+            Self::Plot(factor) => (
+                rows.checked_next_power_of_two()
+                    .expect("rate FFT length overflow"),
+                factor,
+            ),
+        };
+        base.checked_mul(factor.max(1) as usize)
+            .expect("rate FFT length overflow")
+    }
+}
+
 pub fn process_fft(
     complex_vec: &[C32],
     physical_length: i32,
     fft_point: i32,
     sampling_speed: i32,
     rfi_ranges: &[(usize, usize)],
-    rate_padding: u32,
+    rate_padding: impl Into<RatePadding>,
 ) -> (Array2<C32>, usize) {
     process_fft_impl(
         complex_vec,
@@ -155,7 +185,7 @@ pub fn process_fft_with_phase_correction_at_frequency(
     fft_point: i32,
     sampling_speed: i32,
     rfi_ranges: &[(usize, usize)],
-    rate_padding: u32,
+    rate_padding: impl Into<RatePadding>,
     rate_hz_for_correction: impl Into<f64>,
     delay_samples_for_correction: impl Into<f64>,
     acel_hz_for_correction: f32,
@@ -194,7 +224,7 @@ pub(crate) fn process_fft_with_phase_correction_at_times(
     fft_point: i32,
     sampling_speed: i32,
     rfi_ranges: &[(usize, usize)],
-    rate_padding: u32,
+    rate_padding: impl Into<RatePadding>,
     rate_hz: f64,
     delay_samples: f64,
     acel_hz: f32,
@@ -237,7 +267,7 @@ fn process_fft_impl(
     fft_point: i32,
     sampling_speed: i32,
     rfi_ranges: &[(usize, usize)],
-    rate_padding: u32,
+    rate_padding: impl Into<RatePadding>,
     phase_correction: Option<(PhaseCorrection, PhaseTimes<'_>)>,
 ) -> (Array2<C32>, usize) {
     let fft_point_half = (fft_point / 2) as usize;
@@ -246,13 +276,12 @@ fn process_fft_impl(
     } else {
         complex_vec.len() / fft_point_half
     };
-    let base_length = rows.max(1);
     let signal_rows = if physical_length > 0 {
         rows.min(physical_length as usize)
     } else {
         rows
     };
-    let padding_length = base_length.saturating_mul(rate_padding.max(1) as usize);
+    let padding_length = rate_padding.into().fft_len(rows);
     let fftshift_split = padding_length.div_ceil(2);
     let length_f32 = if physical_length > 0 {
         physical_length as f32
@@ -655,6 +684,21 @@ fn apply_phase_factors_in_place(data: &mut [C32], fft_point_half: usize, phases:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plot_fft_rounds_before_padding_without_rescaling_signal() {
+        let input = vec![C32::new(1., 0.); 10 * 4];
+        let (native, n) = process_fft(&input, 10, 8, 32_000_000, &[], 1);
+        assert_eq!(n, 10);
+        for factor in [1, 2, 4, 8] {
+            let padding = RatePadding::Plot(factor);
+            let (plot, m) = process_fft(&input, 10, 8, 32_000_000, &[], padding);
+            assert_eq!(m, 16 * factor as usize);
+            assert_eq!(padding.fft_len(7800), 8192 * factor as usize);
+            assert_eq!(padding.fft_len(8192), 8192 * factor as usize);
+            assert_eq!(plot[[1, m / 2]], native[[1, n / 2]]);
+        }
+    }
 
     #[test]
     fn fused_phase_correction_fft_matches_pre_corrected_fft() {

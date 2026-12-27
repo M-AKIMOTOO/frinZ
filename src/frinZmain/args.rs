@@ -303,7 +303,7 @@ pub struct Args {
     #[arg(long = "frange", num_args = 2, value_names = ["MIN", "MAX"])]
     pub frange: Vec<f32>,
 
-    /// Rate-axis zero padding for plot grids. Measurements and plane TSV use native rows.
+    /// Plot FFT rows = next power of two × factor. Measurements and plane TSV use native rows.
     #[arg(long, default_value_t = DEFAULT_RATE_PADDING)]
     pub rate_padding: u32,
 

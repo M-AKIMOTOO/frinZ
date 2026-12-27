@@ -916,7 +916,10 @@ Example: `YAMAGU32_YAMAGU34_2025001120000_3C84_x_len60s_rfi`
 Ordinary `.cor` fringe analysis and `--search` use exactly the selected
 correlation rows for the fringe-rate FFT, including lengths such as 7800.
 `--plot` and `--plot --freq` use a display grid with a default rate padding of 8.
-`--rate-padding` sets the rate grid for the figure and its plot NPZ sidecar.
+`--rate-padding P` sets the rate grid for the figure and its plot NPZ sidecar.
+The display FFT uses `next_power_of_two(rows) * P` points, including for
+`P=1`. For 10 rows at 1 s per row, the default gives 16 × 8 = 128 points
+at 0.0078125 Hz spacing. The integration time remains 10 s.
 Fringe measurements, SNR, and `--output-plane` use the native FFT grid at every setting.
 
 `--output-plane` saves one TSV per integration window under `frinZ/fringe_graph/`.

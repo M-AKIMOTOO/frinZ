@@ -1135,6 +1135,7 @@ pub fn process_cor_file(
             } else {
                 (0.0, 0.0)
             };
+            let plot_padding = crate::fft::RatePadding::Plot(plot_args.rate_padding);
             let (mut plot_freq_rate_array, plot_padding_length) =
                 if let Some(Ok(fit)) = analysis_results.group_delay {
                     let epoch = sector_time_offsets[0];
@@ -1148,7 +1149,7 @@ pub fn process_cor_file(
                         effective_fft_point,
                         header.sampling_speed,
                         &rfi_ranges,
-                        plot_args.rate_padding,
+                        plot_padding,
                         fit.rate_hz,
                         fit.delay_samples,
                         0.0,
@@ -1165,7 +1166,7 @@ pub fn process_cor_file(
                         effective_fft_point,
                         processing_header.sampling_speed,
                         &rfi_ranges,
-                        plot_args.rate_padding,
+                        plot_padding,
                         plot_rate_correction,
                         plot_delay_correction,
                         0.0,
@@ -1182,7 +1183,7 @@ pub fn process_cor_file(
                         effective_fft_point,
                         processing_header.sampling_speed,
                         &rfi_ranges,
-                        plot_args.rate_padding,
+                        plot_padding,
                     )
                 };
             if let Some(mask) = plot_args.rfi_npz_mask.as_deref() {

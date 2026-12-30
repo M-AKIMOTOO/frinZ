@@ -467,8 +467,12 @@ impl Args {
         self.primary_search_mode() == Some("fringe")
     }
 
+    pub(crate) fn frequency_peak_search(&self) -> bool {
+        self.frequency && self.primary_search_mode() == Some("peak")
+    }
+
     pub(crate) fn search_reference_frequency(&self, observing_frequency: f64) -> f64 {
-        if self.fringe_search() {
+        if self.fringe_search() || self.frequency_peak_search() {
             // NICT fringe applies one rate rotation to the whole spectrum.
             0.0
         } else {
